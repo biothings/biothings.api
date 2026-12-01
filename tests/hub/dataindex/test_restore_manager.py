@@ -479,11 +479,12 @@ async def test_unidentified_destination_is_never_cleaned_up(manager, index_uuid)
 
 
 @pytest.mark.asyncio
-async def test_cancelling_monitoring_preserves_destination(manager, caplog):
+@pytest.mark.parametrize("method", ["restore", "run_restore"])
+async def test_cancelling_monitoring_preserves_destination(manager, caplog, method):
     manager, env, state = manager
     env.wtime = 60
     state.recoveries["index_alpha"] = [{"status": "IN_PROGRESS"}]
-    task = manager.restore(env.name, "snapshot_alpha")
+    task = getattr(manager, method)(env.name, "snapshot_alpha")
 
     async def wait_for_poll():
         while not state.polls:
@@ -496,6 +497,90 @@ async def test_cancelling_monitoring_preserves_destination(manager, caplog):
     assert "index_alpha" in state.existing
     env.client.indices.delete.assert_not_called()
     assert "before retrying" in caplog.text
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "method,snapshots",
+    [
+        ("restore", "snapshot_alpha"),
+        ("restore_many", ["snapshot_alpha"]),
+        ("run_restore", "snapshot_alpha"),
+        ("run_restore", ["snapshot_alpha"]),
+    ],
+)
+@pytest.mark.parametrize("delete_error", [False, True])
+async def test_cancelling_cleanup_waits_and_reports_its_outcome(manager, caplog, method, snapshots, delete_error):
+    manager, env, state = manager
+    state.recoveries["index_alpha"] = [{"status": "FAILED", "reason": "disk watermark"}]
+    started = threading.Event()
+    finish = threading.Event()
+    finished = threading.Event()
+
+    def delete(index):
+        started.set()
+        try:
+            if not finish.wait(5):
+                raise RuntimeError("cleanup test timed out")
+            if delete_error:
+                raise RuntimeError("permission denied")
+            state.existing.pop(index, None)
+            return {"acknowledged": True}
+        finally:
+            finished.set()
+
+    env.client.indices.delete.side_effect = delete
+    task = getattr(manager, method)(env.name, snapshots)
+    try:
+        assert await asyncio.to_thread(started.wait, 2)
+        for _ in range(2):
+            task.cancel()
+            done, _ = await asyncio.wait({task}, timeout=0.01)
+            assert not done, "Cancellation must wait for the running deletion worker"
+        assert "index_alpha" in state.existing
+        finish.set()
+        with pytest.raises(asyncio.CancelledError):
+            await asyncio.wait_for(task, 2)
+        assert finished.is_set()
+        assert ("index_alpha" in state.existing) is delete_error
+        outcome = (
+            "Automatic cleanup failed: RuntimeError: permission denied"
+            if delete_error
+            else "Removed failed destination"
+        )
+        assert outcome in caplog.text and outcome in task.progress[0]
+        assert "CANCELLED" in task.progress[0]
+        assert "was not removed" not in caplog.text
+        env.client.indices.delete.assert_called_once_with(index="index_alpha")
+    finally:
+        finish.set()
+        if not task.done():
+            task.cancel()
+        await asyncio.gather(task, return_exceptions=True)
+        if started.is_set():
+            assert await asyncio.to_thread(finished.wait, 2)
+
+
+@pytest.mark.asyncio
+async def test_interrupted_cleanup_reports_unknown_outcome(manager, monkeypatch, caplog):
+    manager, env, state = manager
+    state.recoveries["index_alpha"] = [{"status": "FAILED", "reason": "disk watermark"}]
+    original = env.job_manager.defer_to_thread
+
+    async def defer(pinfo, operation):
+        if pinfo["step"] == "cleanup:snapshot_alpha":
+            job = asyncio.get_running_loop().create_future()
+            job.cancel()
+            return job
+        return await original(pinfo, operation)
+
+    monkeypatch.setattr(env.job_manager, "defer_to_thread", defer)
+    task = manager.restore(env.name, "snapshot_alpha")
+    with pytest.raises(asyncio.CancelledError):
+        await asyncio.wait_for(task, 2)
+    assert "outcome is unknown" in caplog.text and "outcome is unknown" in task.progress[0]
+    assert "was not removed" not in caplog.text
+    env.client.indices.delete.assert_not_called()
 
 
 @pytest.mark.asyncio

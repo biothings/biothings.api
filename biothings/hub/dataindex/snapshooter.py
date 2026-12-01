@@ -453,8 +453,18 @@ class SnapshotEnv:
                 raise RuntimeError("destination deletion was not acknowledged")
             return f"Removed failed destination index '{name}'; fix the recovery error before retrying."
 
+        async def cleanup_destination():
+            try:
+                return await work("cleanup", cleanup)
+            except Exception as exc:
+                return (
+                    f"Automatic cleanup failed: {type(exc).__name__}: {exc}. "
+                    f"Check whether destination index '{name}' still exists before retrying."
+                )
+
         async def _restore():
             recovery_failed = False
+            cleanup_task = None
             try:
                 progress[0] = f"{name}: RESTORING"
                 indexer, response = await work("restore", submit)
@@ -488,10 +498,8 @@ class SnapshotEnv:
                         if status["status"] == "FAILED":
                             recovery_failed = True
                             progress[0] = f"{name}: CLEANING_UP"
-                            try:
-                                outcome = await work("cleanup", cleanup)
-                            except Exception as exc:
-                                outcome = f"Automatic cleanup failed: {type(exc).__name__}: {exc}. {preserved}"
+                            cleanup_task = self.job_manager.loop.create_task(cleanup_destination())
+                            outcome = await asyncio.shield(cleanup_task)
                             raise RuntimeError(f"Recovery failed for {name}: {status.get('reason', status)}. {outcome}")
                         if status["status"] not in {"INIT", "IN_PROGRESS"}:
                             raise RuntimeError(f"Unexpected recovery status for {name}: {status}")
@@ -502,8 +510,27 @@ class SnapshotEnv:
                     )
                     await asyncio.sleep(delay)
             except asyncio.CancelledError:
-                progress[0] = f"{name}: CANCELLED"
-                logging.warning("Restore monitoring cancelled for %s. %s", name, preserved)
+                if cleanup_task is not None:
+                    progress[0] = f"{name}: CANCELLING (waiting for failed-destination cleanup)"
+                    # Cancellation cannot stop a running deletion thread. Retain
+                    # its outcome, including across repeated cancellation requests.
+                    while not cleanup_task.done():
+                        try:
+                            await asyncio.shield(cleanup_task)
+                        except asyncio.CancelledError:
+                            continue
+                    if cleanup_task.cancelled():
+                        outcome = (
+                            "Automatic cleanup was interrupted; its outcome is unknown. "
+                            f"Check whether destination index '{name}' still exists before retrying."
+                        )
+                    else:
+                        outcome = cleanup_task.result()
+                    progress[0] = f"{name}: CANCELLED. {outcome}"
+                    logging.warning("Restore monitoring cancelled for %s after recovery failed. %s", name, outcome)
+                else:
+                    progress[0] = f"{name}: CANCELLED"
+                    logging.warning("Restore monitoring cancelled for %s. %s", name, preserved)
                 raise
             except Exception as exc:
                 progress[0] = f"{name}: FAILED"
@@ -916,6 +943,9 @@ class SnapshotManager(BaseManager):
                 try:
                     restore_task: asyncio.Task = env._restore_from_plan(plan, row)
                     result.update(status="SUCCESS", result=await restore_task)
+                except asyncio.CancelledError:
+                    progress[position] = restore_task.progress[0]
+                    raise
                 except Exception as exc:
                     result.update(status="FAILED", error=f"{type(exc).__name__}: {exc}")
                 progress[position] = f"{row['index_name']}: {result['status']}"

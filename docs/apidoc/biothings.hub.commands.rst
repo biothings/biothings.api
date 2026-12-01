@@ -775,10 +775,12 @@ method run_restore in module biothings.hub.dataindex.snapshooter
     destination, after checking that its index UUID has not changed. The error
     reports whether cleanup succeeded, failed, or was skipped. Successful batch
     members remain available. Fix the reported recovery problem before retrying.
-    A timeout, cancellation, or uncertain submission or monitoring outcome leaves
-    the destination in place because Elasticsearch may still be recovering it.
-    Check recovery and existence before retrying; wait for recovery to finish or
-    remove the failed destination after verifying it is safe to do so.
+    A timeout, cancellation before cleanup, or uncertain submission or monitoring
+    outcome leaves the destination in place because Elasticsearch may still be
+    recovering it. Once failed-destination cleanup starts, cancellation waits for
+    its outcome and reports whether the destination was removed or cleanup failed
+    or was skipped. Check recovery and existence before retrying; wait for recovery
+    to finish or remove the failed destination after verifying it is safe to do so.
 
     Source aliases are excluded by default; set ``include_aliases=True`` to restore
     them. Restored indices may join existing destination aliases, causing those
