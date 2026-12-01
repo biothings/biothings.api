@@ -1,5 +1,6 @@
 import asyncio
 import copy
+import json
 import threading
 from types import SimpleNamespace
 from unittest.mock import Mock
@@ -532,6 +533,54 @@ async def test_terminal_tracks_batch_and_preserves_database_restore_command(mana
     done = shell.command_info(started["id"])
     assert done["failed"] is False
     assert [row["status"] for row in done["results"][0]["indices"]] == ["SUCCESS", "SUCCESS"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("snapshots", ["snapshot_alpha", ["snapshot_alpha", "snapshot_beta"]])
+@pytest.mark.parametrize("failed", [False, True])
+async def test_terminal_follows_restore_progress_after_preflight(manager, monkeypatch, snapshots, failed):
+    manager, env, state = manager
+    state.recoveries["index_alpha"] = [
+        {"status": "IN_PROGRESS", "progress": "50%"},
+        {"status": "FAILED", "reason": "disk watermark"} if failed else {"status": "DONE", "progress": "100%"},
+    ]
+    recovery_paused = asyncio.Event()
+    finish_recovery = asyncio.Event()
+    original = env.job_manager.defer_to_thread
+
+    async def defer(pinfo, operation):
+        if pinfo["step"] == "recovery:snapshot_alpha" and "index_alpha" in state.polls:
+            recovery_paused.set()
+            await finish_recovery.wait()
+        return await original(pinfo, operation)
+
+    monkeypatch.setattr(env.job_manager, "defer_to_thread", defer)
+    terminal, shell, _ = make_terminal(restore_snapshot=manager.run_restore)
+    argument = json.dumps(snapshots) if isinstance(snapshots, list) else snapshots
+    started = terminal.run(argv=["restore_snapshot", env.name, argument])
+    command_id = started["id"]
+    jobs = shell.launched_commands[command_id]["jobs"]
+    try:
+        await asyncio.wait_for(recovery_paused.wait(), 2)
+        shell.refresh_commands()
+        running = shell.command_info(id=command_id)
+        expected = "index_alpha: RUNNING" if isinstance(snapshots, list) else "index_alpha: IN_PROGRESS 50%"
+        assert running["is_done"] is False and expected in running["progress"]
+        finish_recovery.set()
+        await asyncio.gather(*jobs, return_exceptions=True)
+        shell.refresh_commands()
+        done = shell.command_info(id=command_id)
+        expected = "index_alpha: FAILED" if failed else "index_alpha: SUCCESS"
+        if not isinstance(snapshots, list) and not failed:
+            expected = "index_alpha: DONE 100%"
+        assert done["is_done"] is True and done["failed"] is failed
+        assert expected in done["progress"]
+    finally:
+        finish_recovery.set()
+        for job in jobs:
+            if not job.done():
+                job.cancel()
+        await asyncio.gather(*jobs, return_exceptions=True)
 
 
 @pytest.mark.asyncio

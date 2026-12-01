@@ -376,7 +376,7 @@ class SnapshotEnv:
             raise ValueError("restore requires a single snapshot; use restore_many for a batch")
         return self._restore_from_plan(plan, plan["indices"][0])
 
-    def _restore_from_plan(self, plan, row):
+    def _restore_from_plan(self, plan, row, *, progress=None):
         """Execute a resolved snapshot without repeating its initial preflight."""
         if row["action"] == "blocked":
             raise ValueError(f"Cannot restore snapshot: {row}")
@@ -391,7 +391,9 @@ class SnapshotEnv:
             },
         }
         recovery_timeout = options["recovery_timeout"]
-        progress = [f"{name}: PENDING"]
+        if progress is None:
+            progress = []
+        progress[:] = [f"{name}: PENDING"]
         submission_started = False
         index_uuid = None
         preserved = (
@@ -895,7 +897,7 @@ class SnapshotManager(BaseManager):
         plan = env._restore_plan(snapshots, index, **kwargs)
         return self._restore_many_plan(snapshot_env, plan)
 
-    def _restore_many_plan(self, snapshot_env, plan):
+    def _restore_many_plan(self, snapshot_env, plan, *, progress=None):
         """Submit the already-resolved batch, retaining its repository and snapshot identities."""
         blocked = [row for row in plan["indices"] if row["action"] == "blocked"]
         if blocked:
@@ -903,7 +905,9 @@ class SnapshotManager(BaseManager):
         if not plan["indices"]:
             return []
         env = self.register[snapshot_env]
-        progress = [f"{row['index_name']}: PENDING" for row in plan["indices"]]
+        if progress is None:
+            progress = []
+        progress[:] = [f"{row['index_name']}: PENDING" for row in plan["indices"]]
 
         async def _restore_many():
             async def run(position, row):
@@ -984,10 +988,9 @@ class SnapshotManager(BaseManager):
                 return plan
             if isinstance(snapshot, str):
                 row = plan["indices"][0]
-                restore_task = env._restore_from_plan(plan, row)
+                restore_task = env._restore_from_plan(plan, row, progress=progress)
             else:
-                restore_task = self._restore_many_plan(snapshot_env, plan)
-            future.progress = restore_task.progress
+                restore_task = self._restore_many_plan(snapshot_env, plan, progress=progress)
             return await restore_task
 
         future = self.job_manager.loop.create_task(run())
