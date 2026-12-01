@@ -30,7 +30,7 @@ def repository_family(name):
     """Turn supported date/build placeholders in the name alone into a search pattern."""
     if not isinstance(name, str) or not name:
         raise ValueError("Repository name is missing; specify --repository")
-    pattern = re.sub(r"\$\([a-zA-Z]\)|%\([^)]+\)[#0+ -]*\d*(?:\.\d+)?[diouxXeEfFgGcrsa]", "*", name)
+    pattern = re.sub(r"\$\([^()]+\)|%\([^)]+\)[#0+ -]*\d*(?:\.\d+)?[diouxXeEfFgGcrsa]", "*", name)
     if "$(" in pattern or "%(" in pattern or not pattern.replace("*", ""):
         raise ValueError("Repository template has no searchable family; specify --repository")
     validate_repository(pattern.replace("*", "placeholder"))

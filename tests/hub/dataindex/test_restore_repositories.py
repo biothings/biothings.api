@@ -109,11 +109,19 @@ def release(snapshot, repository):
     }
 
 
-@pytest.mark.parametrize("configured", ["drug_repository-$(Y)", "drug_%(build_config.name)s"])
-def test_searches_registered_family_without_formatting_creation_settings(target, configured):
+@pytest.mark.parametrize(
+    "configured,repository",
+    [
+        ("drug_repository-$(Y)", "drug_repository-2024"),
+        ("drug_repository-$(Y%m%d)", "drug_repository-20241020"),
+        ("drug_repository-$(Y-%m-%d)", "drug_repository-2024-10-20"),
+        ("drug_%(build_config.name)s", "drug_old_build"),
+        ("drug_%(build_config.name)s-$(Y%m%d)", "drug_old_build-20241020"),
+    ],
+)
+def test_searches_registered_family_without_formatting_creation_settings(target, configured, repository):
     env, state = target
     env.repcfg["name"] = configured
-    repository = "drug_repository-2024" if "$(Y)" in configured else "drug_old_build"
     state.add(repository)
     state.add("unrelated_repository")
     row = env._restore_plan("snapshot_alpha")["indices"][0]
@@ -352,7 +360,7 @@ def test_private_s3_release_metadata_uses_existing_install_credentials(target, m
     assert factory.call_args.kwargs["aws_access_key_id"] == "test-key"
 
 
-@pytest.mark.parametrize("configured", ["%(build_config.name)s", "$(Y)"])
+@pytest.mark.parametrize("configured", ["%(build_config.name)s", "$(Y)", "$(Y%m%d)"])
 def test_fully_variable_name_requires_recorded_metadata_or_override(target, configured):
     env, state = target
     env.repcfg["name"] = configured
