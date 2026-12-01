@@ -197,19 +197,26 @@ def test_empty_batch_and_unknown_environment(manager):
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("method", ["restore", "restore_many"])
-async def test_restore_can_rename_and_forward_settings_without_mutating_them(manager, method):
+@pytest.mark.parametrize(
+    "method,selected",
+    [
+        ("restore", "snapshot_alpha"),
+        ("restore_many", ["snapshot_alpha"]),
+        ("run_restore", "snapshot_alpha"),
+        ("run_restore", ["snapshot_alpha"]),
+    ],
+)
+async def test_restore_can_rename_and_forward_settings_without_mutating_them(manager, method, selected):
     manager, env, state = manager
     settings = {"index.number_of_replicas": 0}
     ignored = ["index.routing.allocation.*"]
-    selected = "snapshot_alpha" if method == "restore" else ["snapshot_alpha"]
     task = getattr(manager, method)(
         env.name, selected, "renamed", include_aliases=True, index_settings=settings, ignore_index_settings=ignored
     )
     settings["index.number_of_replicas"] = 2
     ignored.append("index.refresh_interval")
     result = await task
-    if method == "restore_many":
+    if isinstance(selected, list):
         result = result["indices"][0]
     assert result["index_name"] == "renamed"
     assert state.calls[0][3] == {
@@ -260,25 +267,64 @@ async def test_resolved_repository_is_pinned_without_repeating_metadata_lookup(m
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("dry_run", [False, True])
-async def test_command_discovers_repositories_off_the_hub_event_loop(manager, monkeypatch, dry_run):
+@pytest.mark.parametrize("repository", [None, "shared_repository"])
+@pytest.mark.parametrize("snapshots", ["snapshot_alpha", ["snapshot_beta", "snapshot_alpha"]])
+async def test_command_keeps_elasticsearch_requests_off_the_hub_event_loop(
+    manager, monkeypatch, dry_run, repository, snapshots
+):
     manager, env, state = manager
     hub_thread = threading.get_ident()
-    original = env._restore_plan
 
-    def plan(*args, **kwargs):
-        if kwargs.get("repository") is None:
-            assert threading.get_ident() != hub_thread, "Repository discovery must not block the Hub event loop"
-        return original(*args, **kwargs)
+    for operation in (
+        env.client.snapshot.get_repository,
+        env.client.snapshot.get,
+        env.client.indices.get,
+        env.client.indices.get_settings,
+    ):
 
-    monkeypatch.setattr(env, "_restore_plan", plan)
-    task = manager.run_restore(env.name, "snapshot_alpha", dry_run=dry_run)
+        def request(*args, original=operation.side_effect, **kwargs):
+            assert threading.get_ident() != hub_thread, "Elasticsearch requests must not block the Hub event loop"
+            return original(*args, **kwargs)
+
+        monkeypatch.setattr(operation, "side_effect", request)
+
+    task = manager.run_restore(env.name, snapshots, repository=repository, dry_run=dry_run)
     assert isinstance(task, asyncio.Task)
     result = await task
+    count = len(snapshots) if isinstance(snapshots, list) else 1
     if dry_run:
         assert result["dry_run"] is True
+    elif isinstance(snapshots, list):
+        assert all(row["status"] == "SUCCESS" for row in result["indices"])
     else:
         assert result["status"] == "DONE"
-    assert len(state.calls) == (0 if dry_run else 1)
+    assert len(state.calls) == (0 if dry_run else count)
+    # One initial batch read, then one final safety check per submission.
+    assert env.client.snapshot.get.call_count == (1 if dry_run else 1 + count)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("snapshots", ["snapshot_alpha", ["snapshot_alpha"]])
+@pytest.mark.parametrize("change", ["snapshot", "destination"])
+async def test_command_rechecks_resolved_plan_before_submission(manager, monkeypatch, snapshots, change):
+    manager, env, state = manager
+    original = env._restore_plan
+
+    def preflight(*args, **kwargs):
+        plan = original(*args, **kwargs)
+        if kwargs.get("repository") is None:
+            if change == "snapshot":
+                state.metadata["snapshot_alpha"]["uuid"] = "replacement-uuid"
+            else:
+                state.existing["index_alpha"] = {}
+        return plan
+
+    monkeypatch.setattr(env, "_restore_plan", preflight)
+    error = RestoreBatchError if isinstance(snapshots, list) else ValueError
+    reason = "Snapshot changed after preflight" if change == "snapshot" else "already exists"
+    with pytest.raises(error, match=reason):
+        await manager.run_restore(env.name, snapshots)
+    assert state.calls == []
 
 
 @pytest.mark.asyncio
@@ -453,16 +499,12 @@ async def test_cancelling_monitoring_preserves_destination(manager, caplog):
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("method", ["restore_many", "run_restore"])
-async def test_batch_reuses_single_restore_and_preserves_order(manager, monkeypatch, method):
+async def test_batch_reuses_preflight_and_preserves_order(manager, method):
     manager, env, _ = manager
-    native = Mock(wraps=manager.restore)
-    monkeypatch.setattr(manager, "restore", native)
     result = await getattr(manager, method)(env.name, ["snapshot_beta", "snapshot_alpha"])
     assert [row["snapshot"] for row in result["indices"]] == ["snapshot_beta", "snapshot_alpha"]
-    assert [call.args for call in native.call_args_list] == [
-        (env.name, "snapshot_beta", "index_beta"),
-        (env.name, "snapshot_alpha", "index_alpha"),
-    ]
+    assert all(row["status"] == "SUCCESS" for row in result["indices"])
+    assert env.client.snapshot.get.call_count == 3
 
 
 @pytest.mark.asyncio

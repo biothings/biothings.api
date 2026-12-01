@@ -349,7 +349,6 @@ class SnapshotEnv:
         index_settings=None,
         ignore_index_settings=None,
         recovery_timeout=None,
-        _expected_snapshot_uuid=None,
     ):
         """Restore a single-index snapshot and monitor recovery to completion.
 
@@ -375,13 +374,23 @@ class SnapshotEnv:
         plan = self._restore_plan(snapshot, index, **options)
         if len(plan["indices"]) != 1:
             raise ValueError("restore requires a single snapshot; use restore_many for a batch")
-        row = plan["indices"][0]
+        return self._restore_from_plan(plan, plan["indices"][0])
+
+    def _restore_from_plan(self, plan, row):
+        """Execute a resolved snapshot without repeating its initial preflight."""
         if row["action"] == "blocked":
             raise ValueError(f"Cannot restore snapshot: {row}")
-        if _expected_snapshot_uuid is not None and row["snapshot_uuid"] != _expected_snapshot_uuid:
-            raise ValueError(f"Snapshot changed after preflight: {snapshot}")
+        row = copy.deepcopy(row)
+        snapshot = row["snapshot"]
         name = row["index_name"]
-        options["repository"] = row["repository"]
+        options = {
+            "repository": row["repository"],
+            **{
+                key: copy.deepcopy(plan[key])
+                for key in ("include_aliases", "index_settings", "ignore_index_settings", "recovery_timeout")
+            },
+        }
+        recovery_timeout = options["recovery_timeout"]
         progress = [f"{name}: PENDING"]
         submission_started = False
         index_uuid = None
@@ -399,7 +408,7 @@ class SnapshotEnv:
             nonlocal submission_started
             # Recheck identity and destination immediately before submitting. Never
             # retry an uncertain restore request through the client's transport.
-            current = self._restore_plan(snapshot, index, **options)["indices"][0]
+            current = self._restore_plan(snapshot, name, **options)["indices"][0]
             if current["action"] == "blocked":
                 raise ValueError(f"Cannot restore snapshot: {current}")
             if current["snapshot_uuid"] != row["snapshot_uuid"] or current["index_name"] != name:
@@ -414,7 +423,7 @@ class SnapshotEnv:
                 row["repository"],
                 snapshot,
                 name,
-                include_aliases=include_aliases,
+                include_aliases=options["include_aliases"],
                 index_settings=options["index_settings"],
                 ignore_index_settings=options["ignore_index_settings"],
             )
@@ -873,7 +882,7 @@ class SnapshotManager(BaseManager):
         return env.restore(snapshot, index, **kwargs)
 
     def restore_many(self, snapshot_env, snapshots, index=None, **kwargs):
-        """Submit a batch through restore(), retaining every snapshot's outcome.
+        """Restore a batch through the shared executor, retaining every snapshot's outcome.
 
         Preflight the entire batch before submission. Return a task which waits
         for every recovery, raising RestoreBatchError if any snapshot fails.
@@ -884,15 +893,16 @@ class SnapshotManager(BaseManager):
         env = self.register[snapshot_env]
         kwargs = copy.deepcopy(kwargs)
         plan = env._restore_plan(snapshots, index, **kwargs)
-        return self._restore_many_plan(snapshot_env, plan, kwargs)
+        return self._restore_many_plan(snapshot_env, plan)
 
-    def _restore_many_plan(self, snapshot_env, plan, kwargs):
+    def _restore_many_plan(self, snapshot_env, plan):
         """Submit the already-resolved batch, retaining its repository and snapshot identities."""
         blocked = [row for row in plan["indices"] if row["action"] == "blocked"]
         if blocked:
             raise ValueError(f"Cannot restore snapshots: {blocked}")
         if not plan["indices"]:
             return []
+        env = self.register[snapshot_env]
         progress = [f"{row['index_name']}: PENDING" for row in plan["indices"]]
 
         async def _restore_many():
@@ -900,12 +910,7 @@ class SnapshotManager(BaseManager):
                 result = {key: row[key] for key in ("snapshot", "repository", "index_name", "snapshot_uuid")}
                 progress[position] = f"{row['index_name']}: RUNNING"
                 try:
-                    restore_task: asyncio.Task = self.restore(
-                        snapshot_env,
-                        row["snapshot"],
-                        row["index_name"],
-                        **{**kwargs, "repository": row["repository"], "_expected_snapshot_uuid": row["snapshot_uuid"]},
-                    )
+                    restore_task: asyncio.Task = env._restore_from_plan(plan, row)
                     result.update(status="SUCCESS", result=await restore_task)
                 except Exception as exc:
                     result.update(status="FAILED", error=f"{type(exc).__name__}: {exc}")
@@ -979,16 +984,9 @@ class SnapshotManager(BaseManager):
                 return plan
             if isinstance(snapshot, str):
                 row = plan["indices"][0]
-                if row["action"] == "blocked":
-                    raise ValueError(f"Cannot restore snapshot: {row}")
-                restore_task = self.restore(
-                    snapshot_env,
-                    snapshot,
-                    index,
-                    **{**options, "repository": row["repository"], "_expected_snapshot_uuid": row["snapshot_uuid"]},
-                )
+                restore_task = env._restore_from_plan(plan, row)
             else:
-                restore_task = self._restore_many_plan(snapshot_env, plan, options)
+                restore_task = self._restore_many_plan(snapshot_env, plan)
             future.progress = restore_task.progress
             return await restore_task
 

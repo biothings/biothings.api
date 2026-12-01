@@ -755,13 +755,14 @@ method run_restore in module biothings.hub.dataindex.snapshooter
     settings such as a build-templated ``base_path`` are not formatted; Elasticsearch
     uses the existing repository registration. The resolved repository is retained
     through submission, where the snapshot identity and destination are rechecked.
-    The command runs preflight in a worker so catalog downloads do not block the
-    Hub. Dry runs also return a tracked job; the CLI waits for the preview unless
-    detached with ``--no-wait``.
+    The command runs preflight and the final submission checks in workers so
+    catalog downloads and Elasticsearch requests do not block the Hub. Execution
+    reuses the resolved plan. Dry runs also return a tracked job; the CLI waits
+    for the preview unless detached with ``--no-wait``.
 
     ``SnapshotManager.restore()`` delegates a single restore to the environment;
-    ``restore_many()`` reuses it for a batch. ``run_restore()`` handles command dispatch
-    and ``dry_run=True`` previews. Submission and recovery monitoring use
+    ``restore_many()`` uses the same executor for a batch. ``run_restore()`` handles
+    command dispatch and ``dry_run=True`` previews. Submission and recovery monitoring use
     ``ESIndexer.restore()`` and ``get_restore_status()``. The task completes after
     recovery, not merely after Elasticsearch accepts the request. Monitoring has
     no deadline by default (``recovery_timeout=None``). A positive finite
