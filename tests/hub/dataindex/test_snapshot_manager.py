@@ -285,6 +285,37 @@ def test_alias_resolution_and_elasticsearch_errors_propagate(manager):
     assert env.calls == []
 
 
+@pytest.mark.parametrize("entrypoint", ["create_snapshots", "run_snapshot", "dry_run"])
+@pytest.mark.parametrize(
+    "targets, requested",
+    [
+        (["alpha_v1"], ["builder_alias"]),
+        (["alpha_v1"], ["builder_alias", "alpha_v1"]),
+        (["alpha_v1"], ["alpha_v1", "builder_alias"]),
+        (["alpha_v1", "beta_v1"], ["builder_alias", "alpha_v1", "beta_v1"]),
+        (["alpha_v1", "beta_v1"], ["beta_v1", "alpha_v1", "builder_alias"]),
+        (["alpha_v1", "beta_v1"], ["builder_alias", "alpha_v1"]),
+    ],
+)
+def test_requested_aliases_reject_entire_batch_even_with_concrete_targets(manager, entrypoint, targets, requested):
+    manager, env = manager
+    env.client.indices.get.side_effect = None
+    env.client.indices.get.return_value = SimpleNamespace(
+        body={name: {"aliases": {"builder_alias": {}}} for name in targets}
+    )
+    env._doc = Mock()
+    with pytest.raises(ValueError, match="concrete index names, not aliases"):
+        if entrypoint == "dry_run":
+            manager.run_snapshot("source_snapshots", requested, dry_run=True)
+        else:
+            getattr(manager, entrypoint)("source_snapshots", requested)
+    env._doc.assert_not_called()
+    snapshooter.Snapshot.assert_not_called()
+    assert env.calls == []
+    assert env.tasks == []
+    assert env.client.snapshot.mock_calls == []
+
+
 @pytest.mark.asyncio
 async def test_batch_reports_each_result_and_isolates_worker_logs(manager):
     manager, env = manager
@@ -387,6 +418,7 @@ async def test_batch_creates_real_snapshots_in_filesystem_repository(monkeypatch
     suffix = uuid4().hex
     repository = f"biothings-batch-{suffix}"
     names = [f"biothings-batch-{part}-{suffix}" for part in ("alpha", "beta")]
+    alias = f"biothings-batch-alias-{suffix}"
     root = paths[0][0] if isinstance(paths[0], list) else paths[0]
     builds = mongomock.MongoClient().db.builds
     collection = SimpleNamespace(find_one=builds.find_one, replace_one=builds.replace_one, update=builds.update_one)
@@ -438,6 +470,14 @@ async def test_batch_creates_real_snapshots_in_filesystem_repository(monkeypatch
         manager = SnapshotManager.__new__(SnapshotManager)
         manager.register = {env.name: env}
         manager.job_manager = env.job_manager
+
+        client.indices.update_aliases(actions=[{"add": {"index": name, "alias": alias}} for name in names])
+        for requested in ([alias], [alias, *names], [*names, alias]):
+            with pytest.raises(ValueError, match="concrete index names, not aliases"):
+                manager.run_snapshot(env.name, requested, dry_run=True)
+            with pytest.raises(ValueError, match="concrete index names, not aliases"):
+                manager.create_snapshots(env.name, requested)
+        assert all("jobs" not in build for build in builds.find())
 
         preview = manager.run_snapshot(env.name, names, dry_run=True)
         assert [row["action"] for row in preview["indices"]] == ["create", "create"]

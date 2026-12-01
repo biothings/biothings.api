@@ -958,7 +958,9 @@ class SnapshotManager(BaseManager):
             allow_no_indices=True,
         )
         existing = getattr(response, "body", response)
-        if set(existing) - set(names):
+        requested = set(names)
+        aliases = {alias for metadata in existing.values() for alias in metadata.get("aliases", {})}
+        if set(existing) - requested or requested & aliases:
             raise ValueError("Pass concrete index names, not aliases")
         for name in names:
             row = {"index_name": name, "snapshot": snapshot or name}
