@@ -673,6 +673,8 @@ class ESIndexer:
         index_settings=None,
         ignore_index_settings=None,
         include_aliases=True,
+        expected_snapshot_uuid=None,
+        expected_index=None,
     ):
         """Submit a snapshot restore with optional settings and alias controls.
 
@@ -689,6 +691,10 @@ class ESIndexer:
                 omit during restore, such as source-cluster allocation rules.
                 Omitted from the request when None.
             include_aliases (bool): Restore snapshot aliases. Defaults to True.
+            expected_snapshot_uuid (str, optional): Require this exact snapshot
+                identity in the metadata read used to prepare the restore.
+            expected_index (str, optional): Require a complete snapshot containing
+                exactly this source index, before any destination mutation.
 
         Elasticsearch validates the settings. The primary shard count cannot be
         changed with ``index_settings`` or ignored with ``ignore_index_settings``.
@@ -697,7 +703,24 @@ class ESIndexer:
         Returns:
             The Elasticsearch restore response. Recovery may still be running.
         """
-        indices = self.get_indices_from_snapshots(repo_name, snapshot_name)
+        guarded = expected_snapshot_uuid is not None or expected_index is not None
+        if guarded:
+            snapshots = self.get_snapshots(repo_name, snapshot_name)
+            if len(snapshots) != 1 or snapshots[0].get("snapshot") != snapshot_name:
+                raise IndexerException(f"Expected one exact snapshot: {snapshot_name}")
+            metadata = snapshots[0]
+            if expected_snapshot_uuid is not None and metadata.get("uuid") != expected_snapshot_uuid:
+                raise IndexerException(f"Snapshot changed after preflight: {snapshot_name}")
+            indices = metadata.get("indices") or []
+            if (
+                metadata.get("state") != "SUCCESS"
+                or metadata.get("shards", {}).get("failed", 0)
+                or len(indices) != 1
+                or (expected_index is not None and indices != [expected_index])
+            ):
+                raise IndexerException(f"Snapshot contents changed or are incomplete: {snapshot_name}")
+        else:
+            indices = self.get_indices_from_snapshots(repo_name, snapshot_name)
         if not index_name:
             index_name = indices[0]
         indices = ",".join(indices)
@@ -714,8 +737,10 @@ class ESIndexer:
             # this is just about renaming index within snapshot to index_name
             body = {
                 "indices": indices,
-                "rename_replacement": index_name,
-                "ignore_unavailable": True,
+                # Elasticsearch uses Java replacement syntax; index_name is a
+                # literal destination, so '$1' must not become a capture group.
+                "rename_replacement": index_name.replace("\\", "\\\\").replace("$", "\\$"),
+                "ignore_unavailable": not guarded,
                 "rename_pattern": "(.+)",
                 # set to False, snapshots were created without global state anyway.
                 #  In ES8, an error will be raised if set to True
