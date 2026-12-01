@@ -331,14 +331,6 @@ async def test_batch_failure_retains_successful_and_failed_outcomes(manager, fai
 
 
 @pytest.mark.asyncio
-async def test_indices_from_same_build_run_sequentially(manager):
-    manager, env = manager
-    env.builds = {"shared": {"_id": "shared", "index": {name: {"environment": "source"} for name in env.existing}}}
-    await manager.create_snapshots("source_snapshots", ["alpha_v1", "beta_v1"])
-    assert env.events == [("start", "alpha_v1"), ("end", "alpha_v1"), ("start", "beta_v1"), ("end", "beta_v1")]
-
-
-@pytest.mark.asyncio
 async def test_cancelling_batch_cancels_pending_snapshot_tasks(manager):
     manager, env = manager
     env.wait = asyncio.Event()

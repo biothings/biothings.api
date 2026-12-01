@@ -2,6 +2,8 @@ import elasticsearch
 
 from biothings.utils.exceptions import RepositoryVerificationFailed
 
+from .snapshot_lifecycle import repository_operation
+
 
 class Repository:
     def __init__(self, client, repository):
@@ -20,10 +22,12 @@ class Repository:
 
     def create(self, **body):
         # https://www.elastic.co/guide/en/elasticsearch/plugins/current/repository-s3-client.html
-        return self.client.snapshot.create_repository(name=self.name, body=body)
+        with repository_operation():
+            return self.client.snapshot.create_repository(name=self.name, body=body)
 
     def delete(self):
-        self.client.snapshot.delete_repository(name=self.name)
+        with repository_operation():
+            self.client.snapshot.delete_repository(name=self.name)
 
     def verify(self, config):
         """A repository is consider properly setup and working, when:

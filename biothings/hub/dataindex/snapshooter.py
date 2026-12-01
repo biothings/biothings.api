@@ -28,6 +28,7 @@ from biothings.utils.loggers import get_logger
 from config import logger as logging
 
 from . import snapshot_cleanup as cleaner, snapshot_registrar as registrar
+from .snapshot_lifecycle import build_workflow, repository_operation, snapshot_workflow
 from .snapshot_repo import Repository
 from .snapshot_restore import RestoreRepositoryResolver, validate_repository
 from .snapshot_task import Snapshot
@@ -232,46 +233,96 @@ class SnapshotEnv:
         self.logger, _ = get_logger(index, log_folder=log_folder, force=True)
 
     def snapshot(self, index, snapshot=None, recreate_repo=False):
-        self.setup_log(index)
+        if snapshot is not None:
+            if not isinstance(snapshot, str):
+                raise TypeError("snapshot must be a single snapshot name")
+            _snapshot_indices(snapshot, kind="snapshot")
+        # Concurrent single-index calls need the same logger isolation as batches.
+        env = copy.copy(self)
+        env.setup_log(index)
+        build_id = env._doc(index)["_id"]
 
         async def _snapshot(snapshot):
+            async with build_workflow(build_id):
+                build_doc = env._doc(index)
+                cfg = env.repcfg.format(build_doc)
+                async with snapshot_workflow(cfg.repo, snapshot):
+                    return await run_steps(snapshot, cfg)
+
+        async def run_steps(snapshot, cfg):
             x = CumulativeResult()
-            build_doc = self._doc(index)
-            cfg = self.repcfg.format(build_doc)
             for step in ("pre", "snapshot", "post"):
-                state = registrar.dispatch(step)  # _TaskState Class
-                state = state(get_src_build(), build_doc.get("_id"))
-                self.logger.info(state)
+                state = registrar.dispatch(step)(get_src_build(), build_id)
+                env.logger.info(state)
                 state.started()
 
-                job = await self.job_manager.defer_to_thread(
-                    self.pinfo.get_pinfo(step, snapshot),
-                    partial(getattr(self, state.func), cfg, index, snapshot, recreate_repo=recreate_repo),
+                admission = env.job_manager.loop.create_task(
+                    env.job_manager.defer_to_thread(
+                        env.pinfo.get_pinfo(step, snapshot),
+                        partial(getattr(env, state.func), cfg, index, snapshot, recreate_repo=recreate_repo),
+                    )
                 )
+
+                async def execute():
+                    job = await admission
+                    return await job
+
+                # Shield admission as well as execution. A cancelled caller
+                # must not release its build gate while a worker can still
+                # mutate the repository or build metadata.
+                worker = env.job_manager.loop.create_task(execute())
                 try:
-                    dx = await job
-                    dx = StepResult(dx)
-                except RepositoryVerificationFailed as ex:
-                    self.logger.exception(ex)
-                    state.failed(snapshot, detail=ex.args)
-                    raise ex
+                    dx = StepResult(await asyncio.shield(worker))
+                except asyncio.CancelledError:
+                    # JobManager returns immediately after submission, with
+                    # no await between handing work to the executor and
+                    # returning its task. A pending admission can therefore
+                    # still be cancelled without abandoning a running worker.
+                    if not admission.done():
+                        admission.cancel()
+                    while not worker.done():
+                        try:
+                            await asyncio.shield(worker)
+                        except asyncio.CancelledError:
+                            continue
+                        except Exception:
+                            break
+                    try:
+                        dx = StepResult(worker.result())
+                    except asyncio.CancelledError:
+                        state.cancelled({}, detail="Cancelled before submitting snapshot worker")
+                    except Exception as exc:
+                        env.logger.exception(exc)
+                        state.failed({}, detail=f"Cancelled while snapshot worker failed: {exc}")
+                    else:
+                        merge(x.data, dx.data)
+                        state.cancelled({snapshot: x.data}, res=dx.data)
+                    raise
+                except RepositoryVerificationFailed as exc:
+                    env.logger.exception(exc)
+                    state.failed({}, detail=exc.args)
+                    raise
                 except Exception as exc:
-                    self.logger.exception(exc)
+                    env.logger.exception(exc)
                     state.failed({}, detail=str(exc))
                     raise
                 else:
                     merge(x.data, dx.data)
-                    self.logger.info(dx)
-                    self.logger.info(x)
+                    env.logger.info(dx)
+                    env.logger.info(x)
                     state.succeed({snapshot: x.data}, res=dx.data)
             return x
 
-        future = self.job_manager.loop.create_task(_snapshot(snapshot or index))
+        future = env.job_manager.loop.create_task(_snapshot(snapshot or index))
         # logging the result doubles as marking the exception retrieved
-        future.add_done_callback(self.logger.debug)
+        future.add_done_callback(env.logger.debug)
         return future
 
     def pre_snapshot(self, cfg, index, snapshot, **kwargs):
+        with repository_operation():
+            return self._prepare_repository(cfg, index, snapshot, **kwargs)
+
+    def _prepare_repository(self, cfg, index, snapshot, **kwargs):
         bucket = Bucket(self.cloud, cfg.bucket, region=cfg.region)
         repo = Repository(self.client, cfg.repo)
 
@@ -305,19 +356,24 @@ class SnapshotEnv:
         snapshot = Snapshot(self.client, cfg.repo, snapshot)
         self.logger.info(snapshot)
 
-        _replace = False
-        if snapshot.exists():
-            snapshot.delete()
-            self.logger.info(snapshot)
-            _replace = True
+        with repository_operation():
+            _replace = False
+            if snapshot.exists():
+                snapshot.delete()
+                self.logger.info(snapshot)
+                _replace = True
 
-        # ------------------ #
-        snapshot.create(index)
-        # ------------------ #
+            snapshot.create(index)
+            identity = snapshot.info()
+            if not identity or not identity.get("uuid") or identity.get("indices") != [index]:
+                raise ValueError("Created snapshot identity or source index could not be verified")
 
         while True:
             self.logger.info(snapshot)
-            state = snapshot.state()
+            info = snapshot.info()
+            if not info or info.get("uuid") != identity["uuid"] or info.get("indices") != [index]:
+                raise ValueError("Snapshot identity or source index changed while monitoring creation")
+            state = info["state"]
 
             if state == "FAILED":
                 raise ValueError(state)
@@ -803,29 +859,27 @@ class SnapshotManager(BaseManager):
         progress = [f"{row['index_name']}: PENDING" for row in plan["indices"]]
 
         async def _create_snapshots():
-            locks = {row["build_id"]: asyncio.Lock() for row in plan["indices"] if "build_id" in row}
-
             async def run(position, row):
                 result = {key: row[key] for key in ("index_name", "snapshot", "repository") if key in row}
                 if row["action"] == "skip":
                     result.update(status="SKIPPED", reason=row["reason"])
                 else:
-                    async with locks[row["build_id"]]:
-                        progress[position] = f"{row['index_name']}: RUNNING"
-                        try:
-                            # Give each job its own environment for its logger.
-                            worker = copy.copy(self)
-                            worker.register = {**self.register, snapshot_env: copy.copy(env)}
-                            snapshot_task: asyncio.Task[CumulativeResult] = worker.create_snapshot(
-                                snapshot_env, row["index_name"], row["snapshot"], recreate_repo=recreate_repo
-                            )
-                            outcome = await snapshot_task
-                            result.update(
-                                status="SUCCESS",
-                                result=outcome.data if isinstance(outcome, _SnapshotResult) else outcome,
-                            )
-                        except Exception as exc:
-                            result.update(status="FAILED", error=f"{type(exc).__name__}: {exc}")
+                    progress[position] = f"{row['index_name']}: RUNNING"
+                    try:
+                        # The leaf operation owns build serialization; every
+                        # single, batch and automatic path shares that gate.
+                        worker = copy.copy(self)
+                        worker.register = {**self.register, snapshot_env: copy.copy(env)}
+                        snapshot_task: asyncio.Task[CumulativeResult] = worker.create_snapshot(
+                            snapshot_env, row["index_name"], row["snapshot"], recreate_repo=recreate_repo
+                        )
+                        outcome = await snapshot_task
+                        result.update(
+                            status="SUCCESS",
+                            result=outcome.data if isinstance(outcome, _SnapshotResult) else outcome,
+                        )
+                    except Exception as exc:
+                        result.update(status="FAILED", error=f"{type(exc).__name__}: {exc}")
                 progress[position] = f"{row['index_name']}: {result['status']}"
                 return result
 
@@ -860,6 +914,8 @@ class SnapshotManager(BaseManager):
         names = _snapshot_indices(index)
         if snapshot is not None and not isinstance(snapshot, str):
             raise TypeError("snapshot must be a single snapshot name")
+        if snapshot is not None:
+            _snapshot_indices(snapshot, kind="snapshot")
         if len(names) > 1 and snapshot:
             raise ValueError("A custom snapshot name requires a single index")
         if len(names) > 1 and recreate_repo:

@@ -3,8 +3,11 @@ import os
 import time
 from datetime import datetime
 from enum import Enum
+from uuid import uuid4
 
 from biothings.utils.common import merge, timesofar
+
+from .job_registrar import finish_job, metadata_fields, update_one
 
 
 class Stage(Enum):
@@ -30,6 +33,7 @@ class IndexJobStateRegistrar:
 
         self.stage = Stage.READY
         self.t0 = 0
+        self.job_id = uuid4().hex
 
     @staticmethod
     def prune(collection):
@@ -59,8 +63,10 @@ class IndexJobStateRegistrar:
             "pid": os.getpid(),
             **self.context,
             **extra,
+            "id": self.job_id,
         }
-        self.collection.update(
+        update_one(
+            self.collection,
             {"_id": self.build_id},
             {"$push": {"jobs": job}},
         )
@@ -92,18 +98,20 @@ class IndexJobStateRegistrar:
         self.stage.at(Stage.STARTED)
         self.stage = Stage.DONE
 
-        build = self.collection.find_one({"_id": self.build_id})
-        assert build, "Can't find build document '%s'" % self.build_id
+        def prepare(build, job):
+            job["time"] = timesofar(self.t0)
+            job["time_in_s"] = round(time.time() - self.t0, 0)
+            job.pop("pid", None)
+            delta_build = {}
+            func(job, delta_build)
+            merge(build, delta_build)
+            return {
+                path: value
+                for group, names in delta_build.items()
+                for path, value in metadata_fields(build, group, names).items()
+            }
 
-        job = build["jobs"][-1]
-        job["time"] = timesofar(self.t0)
-        job["time_in_s"] = round(time.time() - self.t0, 0)
-        job.pop("pid")
-
-        delta_build = {}
-        func(job, delta_build)
-        merge(build, delta_build)
-        self.collection.replace_one({"_id": build["_id"]}, build)
+        finish_job(self.collection, self.build_id, self.job_id, prepare)
 
 
 class PreIndexJSR(IndexJobStateRegistrar):
