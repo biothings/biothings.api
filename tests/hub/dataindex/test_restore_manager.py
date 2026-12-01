@@ -19,6 +19,8 @@ from biothings.hub.dataindex.snapshooter import (
     SnapshotEnv,
     SnapshotManager,
 )
+from biothings.hub.dataindex.snapshot_task import Snapshot
+from biothings.utils.es import ESIndexer
 from biothings.utils.hub_db import restore as restore_hub_database
 from tests.hub.terminal_fakes import make_terminal
 
@@ -69,7 +71,9 @@ async def manager(monkeypatch):
             assert client is env.client and check_index is False
             self.index = index
 
-        def restore(self, repository, snapshot, index, **options):
+        def restore(self, repository, snapshot, index, *, expected_snapshot_uuid, expected_index, **options):
+            assert state.metadata[snapshot]["uuid"] == expected_snapshot_uuid
+            assert state.metadata[snapshot]["indices"] == [expected_index]
             state.calls.append((repository, snapshot, index, options))
             state.existing[index] = {"settings": {"index": {"uuid": uuid4().hex}}}
             if state.failures.get(snapshot) == "submit":
@@ -89,6 +93,126 @@ async def manager(monkeypatch):
     manager.register = {env.name: env}
     manager.job_manager = env.job_manager
     return manager, env, state
+
+
+@pytest.fixture
+def native_indexer(manager, monkeypatch):
+    """Use the real submission and recovery implementations with a fake ES transport."""
+    manager, env, state = manager
+    original = env.client.snapshot.get.side_effect
+    env.client.snapshot.get.side_effect = lambda repository, snapshot, **kwargs: original(
+        repository, [snapshot] if isinstance(snapshot, str) else snapshot, **kwargs
+    )
+    env.client.info.return_value = {"version": {"number": "8.17.10"}}
+
+    def submit(**kwargs):
+        name = kwargs["body"]["rename_replacement"]
+        state.existing[name] = {"settings": {"index": {"uuid": uuid4().hex, "number_of_shards": "1"}}}
+        return {"accepted": True}
+
+    env.client.snapshot.restore.side_effect = submit
+    env.client.indices.recovery.side_effect = lambda index: {
+        index: {"shards": [{"id": 0, "primary": True, "stage": "DONE"}]}
+    }
+    monkeypatch.setattr(snapshooter, "ESIndexer", ESIndexer)
+    return manager, env, state
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("change", [{"uuid": "replacement"}, {"indices": ["other_index"]}, {"state": "PARTIAL"}])
+async def test_real_indexer_rejects_snapshot_replaced_after_final_preflight(native_indexer, change):
+    manager, env, state = native_indexer
+    original = env.client.snapshot.get.side_effect
+
+    def metadata(repository, snapshot, **kwargs):
+        if isinstance(snapshot, str):
+            state.metadata[snapshot].update(change)
+        return original(repository, snapshot, **kwargs)
+
+    env.client.snapshot.get.side_effect = metadata
+    with pytest.raises(RuntimeError, match="Snapshot changed|contents changed"):
+        await manager.run_restore(env.name, "snapshot_alpha")
+    env.client.snapshot.restore.assert_not_called()
+    assert state.existing == {}
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("when", ["before_first_poll", "within_status", "between_polls"])
+async def test_real_recovery_preserves_recreated_destination(native_indexer, monkeypatch, when):
+    manager, env, state = native_indexer
+    original = env.job_manager.defer_to_thread
+    polls = []
+
+    def replace():
+        state.existing["index_alpha"]["settings"]["index"]["uuid"] = "unrelated-index"
+
+    async def defer(pinfo, operation):
+        if pinfo["step"] == "recovery:snapshot_alpha":
+            if when == "before_first_poll" or (when == "between_polls" and polls):
+                replace()
+        return await original(pinfo, operation)
+
+    def recovery(index):
+        polls.append(index)
+        if when == "within_status":
+            replace()
+        stage = "INDEX" if when == "between_polls" and len(polls) == 1 else "DONE"
+        return {index: {"shards": [{"id": 0, "primary": True, "stage": stage}]}}
+
+    monkeypatch.setattr(env.job_manager, "defer_to_thread", defer)
+    env.client.indices.recovery.side_effect = recovery
+    with pytest.raises(RuntimeError, match="changed during restore recovery.*not removed"):
+        await manager.run_restore(env.name, "snapshot_alpha")
+    assert state.existing["index_alpha"]["settings"]["index"]["uuid"] == "unrelated-index"
+    env.client.indices.delete.assert_not_called()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("cancelled", [False, True])
+async def test_repository_delete_waits_for_real_restore_submission(native_indexer, cancelled):
+    manager, env, _ = native_indexer
+    entered = threading.Event()
+    finish = threading.Event()
+    original_get = env.client.snapshot.get.side_effect
+    original_submit = env.client.snapshot.restore.side_effect
+    order = []
+
+    def metadata(repository, snapshot, **kwargs):
+        response = original_get(repository, snapshot, **kwargs)
+        if isinstance(snapshot, str):
+            entered.set()
+            if not finish.wait(5):
+                raise RuntimeError("submission test timed out")
+        return response
+
+    def submit(**kwargs):
+        order.append("submit")
+        return original_submit(**kwargs)
+
+    env.client.snapshot.get.side_effect = metadata
+    env.client.snapshot.restore.side_effect = submit
+    env.client.snapshot.delete.side_effect = lambda **kwargs: order.append("delete")
+    task = manager.run_restore(env.name, "snapshot_alpha")
+    deletion = None
+    try:
+        assert await asyncio.to_thread(entered.wait, 2)
+        if cancelled:
+            task.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await task
+        deletion = asyncio.create_task(
+            asyncio.to_thread(Snapshot(env.client, "shared_repository", "snapshot_alpha").delete)
+        )
+        done, _ = await asyncio.wait({deletion}, timeout=0.01)
+        assert not done and order == []
+        finish.set()
+        if not cancelled:
+            assert (await asyncio.wait_for(task, 2))["status"] == "DONE"
+        await asyncio.wait_for(deletion, 2)
+        assert order == ["submit", "delete"]
+    finally:
+        finish.set()
+        await asyncio.gather(task, *([deletion] if deletion is not None else []), return_exceptions=True)
 
 
 @pytest.mark.asyncio
@@ -432,7 +556,7 @@ async def test_failed_restore_reports_cleanup_outcome_without_hiding_recovery_er
         else:
             current = NotFoundError("missing", Mock(status=404), {"error": "index_not_found_exception"})
             expected = "already absent"
-        env.client.indices.get_settings.side_effect = [initial, current]
+        env.client.indices.get_settings.side_effect = [initial, initial, initial, current]
     with pytest.raises(RuntimeError, match="disk watermark") as error:
         await manager.restore(env.name, "snapshot_alpha")
     assert expected in str(error.value)
@@ -687,6 +811,7 @@ async def test_restore_real_snapshots_and_settings_on_target(monkeypatch):
     names = [f"biothings-restore-{part}-{suffix}" for part in ("alpha", "beta")]
     snapshots = [f"snapshot-{part}-{suffix}" for part in ("alpha", "beta")]
     renamed = f"renamed-{suffix}"
+    literal = f"literal-$1-{suffix}"
     failed = f"failed-{suffix}"
     alias = f"source-alias-{suffix}"
     root = paths[0][0] if isinstance(paths[0], list) else paths[0]
@@ -757,6 +882,9 @@ async def test_restore_real_snapshots_and_settings_on_target(monkeypatch):
         single = await asyncio.wait_for(manager.run_restore(env.name, snapshots[0], renamed, **options), 60)
         assert single["status"] == "DONE" and single["index_name"] == renamed
         assert client.get(index=renamed, id="1")["_source"] == {"value": 0}
+        literal_result = await asyncio.wait_for(manager.run_restore(env.name, snapshots[0], literal, **options), 60)
+        assert literal_result["index_name"] == literal
+        assert client.get(index=literal, id="1")["_source"] == {"value": 0}
         with pytest.raises(RuntimeError, match="Recovery failed.*Removed failed destination"):
             await asyncio.wait_for(
                 manager.run_restore(
@@ -773,7 +901,7 @@ async def test_restore_real_snapshots_and_settings_on_target(monkeypatch):
         env._doc.assert_not_called()
     finally:
         try:
-            client.options(ignore_status=404).indices.delete(index=[*names, renamed, failed])
+            client.options(ignore_status=404).indices.delete(index=[*names, renamed, literal, failed])
             client.options(ignore_status=404).snapshot.delete(repository=repository, snapshot="_all")
             client.options(ignore_status=404).snapshot.delete_repository(name=duplicate_repository)
             client.options(ignore_status=404).snapshot.delete_repository(name=repository)

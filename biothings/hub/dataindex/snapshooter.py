@@ -188,6 +188,10 @@ class RestoreBatchError(RuntimeError):
         super().__init__("Restore batch failed: " + json.dumps(results, default=str))
 
 
+class RestoreDestinationChanged(RuntimeError):
+    """Recovery no longer identifies the destination created by this restore."""
+
+
 def _snapshot_indices(index, *, kind="index"):
     names = [index] if isinstance(index, str) else index
     if not isinstance(names, list):
@@ -462,8 +466,19 @@ class SnapshotEnv:
             job = await self.job_manager.defer_to_thread(self.pinfo.get_pinfo(step, snapshot), operation)
             return await job
 
+        def destination_uuid():
+            settings = self.client.indices.get_settings(index=name, name="index.uuid")
+            current_uuid = settings[name]["settings"]["index"]["uuid"]
+            if not current_uuid:
+                raise RuntimeError(f"Cannot identify restored destination index '{name}'")
+            return current_uuid
+
         def submit():
-            nonlocal submission_started
+            with repository_operation():
+                return submit_locked()
+
+        def submit_locked():
+            nonlocal submission_started, index_uuid
             # Recheck identity and destination immediately before submitting. Never
             # retry an uncertain restore request through the client's transport.
             current = self._restore_plan(snapshot, name, **options)["indices"][0]
@@ -484,20 +499,29 @@ class SnapshotEnv:
                 include_aliases=options["include_aliases"],
                 index_settings=options["index_settings"],
                 ignore_index_settings=options["ignore_index_settings"],
+                expected_snapshot_uuid=row["snapshot_uuid"],
+                expected_index=row["source_index"],
             )
+            if response.get("accepted"):
+                # Capture ownership before returning control to the monitor.
+                index_uuid = destination_uuid()
             return indexer, response
 
         def recovery(indexer):
-            nonlocal index_uuid
-            if index_uuid is None:
-                settings = self.client.indices.get_settings(index=name, name="index.uuid")
-                current_uuid = settings[name]["settings"]["index"]["uuid"]
-                if not current_uuid:
-                    raise RuntimeError(f"Cannot identify restored destination index '{name}'")
-                index_uuid = current_uuid
-            return indexer.get_restore_status()
+            def check_identity():
+                if destination_uuid() != index_uuid:
+                    raise RestoreDestinationChanged(f"Destination index '{name}' changed during restore recovery")
+
+            check_identity()
+            status = indexer.get_restore_status()
+            check_identity()
+            return status
 
         def cleanup():
+            with repository_operation():
+                return cleanup_locked()
+
+        def cleanup_locked():
             try:
                 settings = self.client.indices.get_settings(index=name, name="index.uuid")
                 if settings[name]["settings"]["index"]["uuid"] != index_uuid:
@@ -536,6 +560,8 @@ class SnapshotEnv:
                         status = await asyncio.wait_for(work("recovery", partial(recovery, indexer)), remaining)
                     except asyncio.TimeoutError:
                         raise TimeoutError(f"Recovery timed out for {name}") from None
+                    except RestoreDestinationChanged:
+                        raise
                     except Exception as exc:
                         errors += 1
                         if errors >= 3:
@@ -690,6 +716,7 @@ class SnapshotEnv:
                 row.update(action="blocked", reason="expected a snapshot containing exactly one index")
                 continue
             _snapshot_indices(indices)
+            row["source_index"] = indices[0]
             row["index_name"] = index or indices[0]
             row["snapshot_uuid"] = metadata["uuid"]
             targets.setdefault(row["index_name"], []).append(row)
