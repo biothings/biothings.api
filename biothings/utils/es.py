@@ -1380,9 +1380,11 @@ class Collection:
     # a subset of mongo operators
     # for partial document editing
 
-    def _update_one(self, doc, update, *args, **kwargs):
+    def _update_one(self, doc, update, *args, replace_fields=False, **kwargs):
         if args or kwargs:
             raise NotImplementedError()
+        if replace_fields and set(update) != {"$set"}:
+            raise ValueError("replace_fields requires only the $set operator")
 
         if not len(update) == 1:
             raise ValueError("Invalid operator.")
@@ -1398,8 +1400,11 @@ class Collection:
 
         if "$set" in update:
             _update = json.loads(to_json(update["$set"]))
-            _update = parse_dot_fields(_update)
-            doc = update_dict_recur(doc, _update)
+            if replace_fields:
+                doc.update(_update)
+            else:
+                _update = parse_dot_fields(_update)
+                doc = update_dict_recur(doc, _update)
 
         elif "$unset" in update:
             for dotk, v in traverse(doc):
@@ -1432,12 +1437,19 @@ class Collection:
 
         self._write_one(doc)
 
-    def update_one(self, filter, update, upsert=False, *args, **kwargs):
+    def update_one(self, filter, update, upsert=False, *args, replace_fields=False, **kwargs):
+        """Update a document; replace_fields exactly assigns top-level $set fields.
+
+        The default recursively merges dictionaries and expands dotted paths.
+        Exact replacement keeps the supplied fields and their nested keys literal.
+        """
+        if replace_fields and set(update) != {"$set"}:
+            raise ValueError("replace_fields requires only the $set operator")
         doc = self.find_one(filter) or {}
         if not (doc or upsert):
             raise ValueError("No Match.")
 
-        self._update_one(doc, update, *args, **kwargs)
+        self._update_one(doc, update, *args, replace_fields=replace_fields, **kwargs)
 
     def update_many(self, filter, update, upsert=False, *args, **kwargs):
         docs = self.find(filter)

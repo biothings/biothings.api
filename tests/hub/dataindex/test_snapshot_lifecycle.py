@@ -11,10 +11,35 @@ import pytest_asyncio
 from biothings.hub.dataindex import snapshot_cleanup, snapshot_lifecycle, snapshot_registrar, snapshooter
 from biothings.hub.dataindex.snapshot_repo import Repository
 from biothings.hub.dataindex.snapshot_task import Snapshot
-from biothings.hub.dataindex.indexer_registrar import MainIndexJSR
+from biothings.hub.dataindex.indexer_registrar import MainIndexJSR, PostIndexJSR
 from biothings.hub.dataindex.snapshooter import ProcessInfo, RepositoryConfig, SnapshotEnv, SnapshotManager
 from biothings.utils.es import Collection as ESCollection
 from biothings.utils.sqlite3 import Database as SQLiteDatabase
+
+
+def portable_collection(backend, tmp_path):
+    if backend == "sqlite":
+        return SQLiteDatabase(str(tmp_path), "hubdb")["builds"]
+
+    class MemoryDatabase:
+        def __init__(self):
+            self.documents = {}
+
+        def _exists(self, name):
+            return True
+
+        def _read(self, name):
+            return copy.deepcopy(self.documents)
+
+        def _modify(self, name, operation):
+            operation(self.documents)
+
+    return ESCollection("builds", MemoryDatabase())
+
+
+@pytest.fixture(params=["sqlite", "es"])
+def portable_builds(request, tmp_path):
+    return portable_collection(request.param, tmp_path)
 
 
 @pytest_asyncio.fixture
@@ -247,24 +272,8 @@ async def test_custom_snapshot_selectors_are_rejected_before_any_side_effect(cre
 
 @pytest.mark.parametrize("backend", ["mongo", "wrapped", "sqlite", "es"])
 def test_registrar_finishes_its_own_job_and_preserves_unrelated_build_fields(backend, tmp_path):
-    if backend == "sqlite":
-        builds = SQLiteDatabase(str(tmp_path), "hubdb")["builds"]
-    elif backend == "es":
-
-        class MemoryDatabase:
-            def __init__(self):
-                self.documents = {}
-
-            def _exists(self, name):
-                return True
-
-            def _read(self, name):
-                return copy.deepcopy(self.documents)
-
-            def _modify(self, name, operation):
-                operation(self.documents)
-
-        builds = ESCollection("builds", MemoryDatabase())
+    if backend in {"sqlite", "es"}:
+        builds = portable_collection(backend, tmp_path)
     else:
         builds = mongomock.MongoClient().db.builds
     builds.insert_one({"_id": "shared", "pending": ["snapshot"]})
@@ -338,6 +347,101 @@ def test_index_registrar_removes_only_its_incomplete_registration(native_mongo):
     state.started()
     state.succeed_without_registration()
     assert builds.find_one({"_id": "shared"})["index"] == {"ready": {"environment": "source"}}
+
+
+@pytest.mark.parametrize("index_name", ["incomplete", "incomplete.v1"])
+@pytest.mark.parametrize("other_indices", [{}, {"ready": {"environment": "source"}}])
+def test_portable_registration_stays_absent_when_post_indexing_fails(portable_builds, index_name, other_indices):
+    builds = portable_builds
+    builds.insert_one(
+        {
+            "_id": "shared",
+            "index": {index_name: {"environment": "source"}, **other_indices},
+            "snapshot": {"previous": {"index_name": "ready"}},
+            "pending": ["snapshot"],
+        }
+    )
+    main = MainIndexJSR(builds, "shared", index_name)
+    main.started()
+    main.succeed_without_registration()
+    post = PostIndexJSR(builds, "shared", index_name)
+    post.started()
+    assert builds.find_one({"_id": "shared"})["index"] == other_indices
+    post.failed("post-index processing failed")
+    build = builds.find_one({"_id": "shared"})
+    assert build["index"] == other_indices
+    assert [job["status"] for job in build["jobs"]] == ["success", "failed"]
+    assert build["snapshot"] == {"previous": {"index_name": "ready"}}
+    assert build["pending"] == ["snapshot"]
+
+
+@pytest.mark.parametrize("group", ["index", "snapshot"])
+@pytest.mark.parametrize("name", ["entry", "entry.v1"])
+def test_portable_registrar_replacement_drops_stale_nested_metadata(portable_builds, group, name):
+    builds = portable_builds
+    builds.insert_one(
+        {
+            "_id": "shared",
+            group: {name: {"old": True, "nested": {"stale": True}}, "untouched": {"keep": True}},
+            "pending": ["release_note"],
+        }
+    )
+    replacement = {"__REPLACE__": True, "nested": {"current": "$literal"}}
+    if group == "index":
+        state = MainIndexJSR(builds, "shared", name)
+        result = replacement
+    else:
+        state = snapshot_registrar.MainSnapshotState(builds, "shared")
+        result = {name: replacement}
+    state.started()
+    state.succeed(result)
+    build = builds.find_one({"_id": "shared"})
+    assert build[group] == {name: {"nested": {"current": "$literal"}}, "untouched": {"keep": True}}
+    assert build["pending"] == ["release_note"]
+    assert build["jobs"][0]["status"] == "success"
+
+
+def test_portable_registrar_preserves_unrelated_update_after_its_read(portable_builds, monkeypatch):
+    builds = portable_builds
+    builds.insert_one({"_id": "shared", "index": {"incomplete": {"environment": "source"}}})
+    state = MainIndexJSR(builds, "shared", "incomplete")
+    state.started()
+    original_update = builds.update_one
+
+    def update(query, delta, **kwargs):
+        if kwargs.get("replace_fields"):
+            original_update(query, {"$set": {"pending": ["release_note"], "snapshot": {"new": {}}}})
+        return original_update(query, delta, **kwargs)
+
+    monkeypatch.setattr(builds, "update_one", update)
+    state.succeed_without_registration()
+    build = builds.find_one({"_id": "shared"})
+    assert build["index"] == {}
+    assert build["pending"] == ["release_note"]
+    assert build["snapshot"] == {"new": {}}
+
+
+def test_portable_exact_field_replacement_is_opt_in(portable_builds):
+    builds = portable_builds
+    builds.insert_one({"_id": "shared", "index": {"old": {}}, "pending": ["snapshot"]})
+    builds.update_one({"_id": "shared"}, {"$set": {"index": {"new.v1": {}}}})
+    assert builds.find_one({"_id": "shared"})["index"] == {"old": {}, "new.v1": {}}
+    builds.update_one({"_id": "shared"}, {"$set": {"index": {}}}, replace_fields=True)
+    assert builds.find_one({"_id": "shared"}) == {"_id": "shared", "index": {}, "pending": ["snapshot"]}
+
+
+@pytest.mark.parametrize("update", [{"$unset": {"index": ""}}, {"$push": {"jobs": {}}}])
+def test_portable_exact_field_replacement_requires_set(portable_builds, update):
+    builds = portable_builds
+    document = {"_id": "shared", "index": {"ready": {}}}
+    builds.insert_one(document)
+    operations = [builds.update_one]
+    if isinstance(builds, ESCollection):
+        operations.append(builds.update_many)
+    for operation in operations:
+        with pytest.raises(ValueError, match="replace_fields requires only the \\$set operator"):
+            operation({"_id": "shared"}, update, replace_fields=True)
+        assert builds.find_one({"_id": "shared"}) == document
 
 
 @pytest.mark.parametrize("native_mongo", [False, True])

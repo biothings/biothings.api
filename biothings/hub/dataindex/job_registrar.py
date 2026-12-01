@@ -2,6 +2,9 @@
 
 from pymongo.collection import Collection
 
+from biothings.utils.es import Collection as ESCollection
+from biothings.utils.sqlite3 import Collection as SQLiteCollection
+
 REMOVE = object()
 
 
@@ -11,9 +14,9 @@ def metadata_fields(build, group, names):
     return {group: entries} if entries else {}
 
 
-def update_one(collection, query, update):
+def update_one(collection, query, update, **kwargs):
     operation = getattr(collection, "update_one", None) or collection.update
-    return operation(query, update)
+    return operation(query, update, **kwargs)
 
 
 def finish_job(collection, build_id, job_id, prepare):
@@ -33,6 +36,7 @@ def finish_job(collection, build_id, job_id, prepare):
         raise ValueError(f"Can't find job '{job_id}' in build '{build_id}'")
     changes = prepare(build, job)
     query = {"_id": build_id}
+    options = {}
     mongo = isinstance(collection, Collection) or type(collection).__module__.split(".")[0] == "mongomock"
     if mongo:
         query["jobs.id"] = job_id
@@ -78,4 +82,8 @@ def finish_job(collection, build_id, job_id, prepare):
     else:
         fields = {"jobs": build["jobs"], **{group: build[group] for group in changes}}
         update = {"$set": fields}
-    update_one(collection, query, update)
+        if isinstance(collection, (SQLiteCollection, ESCollection)):
+            # These backends merge dictionaries by default, which would
+            # resurrect removed metadata and retain replaced nested fields.
+            options["replace_fields"] = True
+    update_one(collection, query, update, **options)
