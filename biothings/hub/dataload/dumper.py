@@ -690,17 +690,35 @@ class FTPDumper(BaseDumper):
         self.client.close()
         self.client = None
 
+    def new_download_client(self):
+        """
+        Open an FTP connection for one download, set up by prepare_client() (so a subclass's
+        settings, eg. keepalive, apply), without touching self.client.
+
+        With free-threaded workers (HUB_FREE_THREADED_WORKERS), do_dump() runs parallel
+        downloads (MAX_PARALLEL_DUMP) in threads sharing this dumper, and an FTP control
+        connection carries one transfer at a time: sharing self.client failed them with
+        "450 RETR: data transfer in progress", and the failing one then closed the connection
+        under the others. Worker processes get a copy of the dumper each, with no client
+        (released after the checks), so they already opened a connection per download.
+        """
+        dumper = object.__new__(type(self))
+        dumper.__dict__.update(self.__dict__)
+        # a state of its own for the client, sharing the rest (logger, src_dump...)
+        dumper._state = dict(self._state, client=None)
+        dumper.prepare_client()
+        return dumper._state["client"]
+
     def download(self, remotefile, localfile):
         self.prepare_local_folders(localfile)
         self.logger.debug("Downloading '%s' as '%s'" % (remotefile, localfile))
         block_size = self._get_optimal_buffer_size()
-        if self.need_prepare():
-            self.prepare_client()
+        client = self.new_download_client()
         try:
             with open(localfile, "wb") as out_f:
-                self.client.retrbinary(cmd="RETR %s" % remotefile, callback=out_f.write, blocksize=block_size)
+                client.retrbinary(cmd="RETR %s" % remotefile, callback=out_f.write, blocksize=block_size)
             # set the mtime to match remote ftp server
-            response = self.client.sendcmd("MDTM " + remotefile)
+            response = client.sendcmd("MDTM " + remotefile)
             code, lastmodified = response.split()
             # an example: 'last-modified': '20121128150000'
             lastmodified = time.mktime(datetime.strptime(lastmodified, "%Y%m%d%H%M%S").timetuple())
@@ -708,10 +726,9 @@ class FTPDumper(BaseDumper):
             return code
         except Exception as e:
             self.logger.error("Error while downloading %s: %s" % (remotefile, e))
-            self.release_client()
             raise
         finally:
-            self.release_client()
+            client.close()
 
     def remote_is_better(self, remotefile, localfile):
         """'remotefile' is relative path from current working dir (CWD_DIR),
@@ -803,7 +820,11 @@ class LastModifiedFTPDumper(LastModifiedBaseDumper):
     def release_client(self):
         pass
 
-    def get_client_for_url(self, url):
+    def get_client_for_url(self, url, prepare=True):
+        """
+        An FTPDumper for url's host and folder, with a connection when prepare is True (its
+        download() opens a connection of its own, so download() here doesn't prepare one)
+        """
         split = urlparse.urlsplit(url)
         klass = type(
             "dynftpdumper",
@@ -818,7 +839,8 @@ class LastModifiedFTPDumper(LastModifiedBaseDumper):
             },
         )
         ftpdumper = klass()
-        ftpdumper.prepare_client()
+        if prepare:
+            ftpdumper.prepare_client()
         return ftpdumper
 
     def get_remote_file(self, url):
@@ -845,7 +867,7 @@ class LastModifiedFTPDumper(LastModifiedBaseDumper):
         return isitbetter
 
     def download(self, urlremotefile, localfile, headers={}):  # noqa: B006
-        ftpdumper = self.get_client_for_url(urlremotefile)
+        ftpdumper = self.get_client_for_url(urlremotefile, prepare=False)
         remotefile = self.get_remote_file(urlremotefile)
         return ftpdumper.download(remotefile, localfile)
 
