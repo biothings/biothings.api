@@ -1,6 +1,8 @@
 import json
 import os
 import re
+from datetime import timezone
+from email.utils import parsedate_to_datetime
 from functools import partial
 from urllib.parse import urljoin, urlparse
 
@@ -160,10 +162,18 @@ class BiothingsDumper(HTTPDumper):
     def anonymous_download(self, remoteurl, localfile, headers=None):
         headers = headers or {}
         res = super(BiothingsDumper, self).download(remoteurl, localfile, headers=headers)
-        # use S3 metadata to set local mtime
-        # we add 1 second to make sure we wouldn't download remoteurl again
-        # because remote is older by just a few milliseconds
-        lastmodified = int(res.headers["x-amz-meta-lastmodified"]) + 1
+        legacy_mtime = res.headers.get("x-amz-meta-lastmodified")
+        if legacy_mtime is not None:
+            lastmodified = int(legacy_mtime)
+        elif header := res.headers.get("Last-Modified"):
+            modified = parsedate_to_datetime(header)
+            if modified.tzinfo is None:
+                modified = modified.replace(tzinfo=timezone.utc)
+            lastmodified = modified.timestamp()
+        else:
+            return res
+        # Add one second to avoid re-downloading due to timestamp rounding.
+        lastmodified += 1
         os.utime(localfile, (lastmodified, lastmodified))
         return res
 
