@@ -162,19 +162,30 @@ class BiothingsDumper(HTTPDumper):
     def anonymous_download(self, remoteurl, localfile, headers=None):
         headers = headers or {}
         res = super(BiothingsDumper, self).download(remoteurl, localfile, headers=headers)
+        if res is None:
+            return None
+
+        lastmodified: int | float | None = None
         legacy_mtime = res.headers.get("x-amz-meta-lastmodified")
         if legacy_mtime is not None:
-            lastmodified = int(legacy_mtime)
-        elif header := res.headers.get("Last-Modified"):
-            modified = parsedate_to_datetime(header)
-            if modified.tzinfo is None:
-                modified = modified.replace(tzinfo=timezone.utc)
-            lastmodified = modified.timestamp()
-        else:
-            return res
-        # Add one second to avoid re-downloading due to timestamp rounding.
-        lastmodified += 1
-        os.utime(localfile, (lastmodified, lastmodified))
+            try:
+                lastmodified = int(legacy_mtime)
+            except (TypeError, ValueError):
+                self.logger.warning("Ignoring malformed x-amz-meta-lastmodified header")
+
+        if lastmodified is None and (header := res.headers.get("Last-Modified")) is not None:
+            try:
+                modified = parsedate_to_datetime(header)
+                if modified.tzinfo is None:
+                    modified = modified.replace(tzinfo=timezone.utc)
+                lastmodified = modified.timestamp()
+            except (TypeError, ValueError, OverflowError):
+                self.logger.warning("Ignoring malformed Last-Modified header")
+
+        if lastmodified is not None:
+            # Add one second to avoid re-downloading due to timestamp rounding.
+            lastmodified += 1
+            os.utime(localfile, (lastmodified, lastmodified))
         return res
 
     def auth_download(self, bucket_name, key, localfile, headers=None):
