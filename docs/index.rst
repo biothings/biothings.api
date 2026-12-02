@@ -67,6 +67,7 @@ We recommend to follow `this tutorial <tutorial/studio.html>`_ to develop your f
    :hidden:
    :caption: Documentation
 
+   query_syntax
    apidoc/biothings.web
    apidoc/biothings.tests
    apidoc/biothings.utils
