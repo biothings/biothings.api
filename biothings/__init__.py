@@ -8,7 +8,7 @@ class _version_info(NamedTuple):
     micro: int
 
 
-version_info = _version_info(1, 2, 2)
+version_info = _version_info(1, 3, 0)
 __version__ = ".".join(map(str, version_info))
 
 

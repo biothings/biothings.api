@@ -1,3 +1,28 @@
+v1.3.0 (2026/12/03)
+    Highlights:
+        - Run registered Hub commands and custom hooks from BioThings Studio or the new `biothings-cli hub` command group. ([#488](https://github.com/biothings/biothings.api/pull/488))
+        - Create Elasticsearch snapshots for multiple indices and restore snapshots with preflight checks and recovery monitoring. ([#491](https://github.com/biothings/biothings.api/pull/491))
+
+    biothings.hub improvements:
+        - Added command discovery, progress, cancellation, and build and source summaries to the Hub terminal. Added `HOOKS_FOLDER` for custom commands and confirmation for commands that can change or delete data. ([#488](https://github.com/biothings/biothings.api/pull/488))
+        - The `snapshot` command accepts a list of concrete index names and supports dry runs. Python callers can use `SnapshotManager.create_snapshot()` or `create_snapshots()`. The Python method `SnapshotManager.snapshot()` is deprecated. ([#491](https://github.com/biothings/biothings.api/pull/491))
+        - Added `restore_snapshot` for single or batch restores to a configured Elasticsearch cluster. It discovers registered repositories, supports dry runs and destination settings, and tracks each restore through recovery. Source aliases are excluded by default, and the CLI asks for confirmation when including them. ([#491](https://github.com/biothings/biothings.api/pull/491))
+        - Fixed data release installs to wait for all primary shards before moving the alias and to retry already-downloaded releases. Restored index names now start with the API alias, and cleanup applies `RELEASE_KEEP_N_RECENT_INDICES` to indices that match the install naming scheme. ([#488](https://github.com/biothings/biothings.api/pull/488), [#489](https://github.com/biothings/biothings.api/pull/489))
+        - Made bulk dumps and uploads report each source's outcome and propagate cancellation. Kept release checks off the Hub event loop and made snapshot publishing wait for its queued release note. ([#488](https://github.com/biothings/biothings.api/pull/488))
+        - Redacted credentials in Hub API results and errors, and fixed event delivery and UTC timestamps for BioThings Studio. ([#488](https://github.com/biothings/biothings.api/pull/488))
+        - Fixed FTP downloads running in parallel with free-threaded workers by giving each download its own connection. ([#502](https://github.com/biothings/biothings.api/pull/502))
+        - Reported renamed data sources and statistics as removals and additions in data release notes. ([0593ac8](https://github.com/biothings/biothings.api/commit/0593ac8ada40122531ebbd4686a7a5f831cf05fd))
+
+    biothings.cli improvements:
+        - Added Hub login, help, command history, job inspection, and an interactive shell. Unattended runs print results to standard output and can resume waiting after connection drops. Added `biothings-cli --version`. ([#488](https://github.com/biothings/biothings.api/pull/488))
+        - Fixed creation, validation, and inspection of new data plugins, and made `dataplugin upload --parallel` write to the CLI's configured database. ([#488](https://github.com/biothings/biothings.api/pull/488))
+
+    biothings.utils improvements:
+        - Added `ESIndexer.close_client()` and restore options for overriding or ignoring index settings and controlling alias restoration. ([#490](https://github.com/biothings/biothings.api/pull/490))
+        - Reduced free-threaded contention in `dict_sweep` and `jsonpatch.multidict` and added a parser benchmark. ([#487](https://github.com/biothings/biothings.api/pull/487))
+        - Fixed `int_convert` and `float_convert` to convert each list value individually and made dot-string lookups skip plain list items. ([#493](https://github.com/biothings/biothings.api/pull/493), [#497](https://github.com/biothings/biothings.api/pull/497))
+        - Hardened tar extraction to check path containment by complete directory names. ([#495](https://github.com/biothings/biothings.api/pull/495))
+
 v1.2.2 (2026/10/22)
     biothings.web improvements:
         - Added the `QUERY_POST_MAX_HITS` setting (100,000 by default, `None` to turn it off), and POST `/query` now returns a 400 error when the number of query terms times `size` is over it. The error explains that `size` applies to each query term and gives the largest `size` that fits, and also suggests a species filter in APIs with a `species` parameter. A request without `size` counts as 10 hits per term. ([#482](https://github.com/biothings/biothings.api/pull/482))
