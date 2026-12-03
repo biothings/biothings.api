@@ -23,6 +23,18 @@ def test_close_client_releases_connections_without_closing_index(indexer):
     indexer._es.indices.close.assert_not_called()
 
 
+def test_indexer_can_reuse_configured_client_without_opening_another(monkeypatch):
+    client = Mock()
+    client.info.return_value = {"version": {"number": "8.18.0"}}
+    factory = Mock(side_effect=AssertionError("Should reuse the configured client"))
+    monkeypatch.setattr(es, "get_es", factory)
+    indexer = es.ESIndexer("destination", check_index=False, client=client)
+    assert indexer._es is client
+    assert indexer._index == "destination"
+    factory.assert_not_called()
+    client.close.assert_not_called()
+
+
 def test_close_still_closes_index_without_closing_client(indexer):
     indexer.close()
 
@@ -124,3 +136,67 @@ def test_restore_preserves_positional_destination_and_purge_arguments(indexer):
     body = indexer._es.snapshot.restore.call_args.kwargs["body"]
     assert body["indices"] == "source_index"
     assert body["rename_replacement"] == "destination_index"
+
+
+@pytest.mark.parametrize("destination", ["restored-$1", "restored-$$", "restored-$"])
+def test_restore_treats_destination_as_a_literal_name(indexer, destination):
+    indexer.restore("test_repo", "test_snapshot", destination)
+    body = indexer._es.snapshot.restore.call_args.kwargs["body"]
+    assert body["rename_replacement"] == destination.replace("$", "\\$")
+
+
+@pytest.mark.parametrize(
+    "change,reason",
+    [
+        ({"uuid": "replacement"}, "Snapshot changed"),
+        ({"indices": ["other_index"]}, "contents changed"),
+        ({"indices": ["source_index", "other_index"]}, "contents changed"),
+        ({"state": "PARTIAL"}, "incomplete"),
+        ({"shards": {"failed": 1}}, "incomplete"),
+        ({"snapshot": "other_snapshot"}, "one exact snapshot"),
+    ],
+)
+def test_guarded_restore_validates_identity_and_contents_before_purge(indexer, change, reason):
+    metadata = {
+        "snapshot": "test_snapshot",
+        "uuid": "expected-uuid",
+        "indices": ["source_index"],
+        "state": "SUCCESS",
+        "shards": {"failed": 0},
+        **change,
+    }
+    indexer._es.snapshot.get.return_value = {"snapshots": [metadata]}
+    with pytest.raises(es.IndexerException, match=reason):
+        indexer.restore(
+            "test_repo",
+            "test_snapshot",
+            "destination",
+            True,
+            expected_snapshot_uuid="expected-uuid",
+            expected_index="source_index",
+        )
+    indexer._es.snapshot.restore.assert_not_called()
+    indexer._es.indices.delete.assert_not_called()
+
+
+def test_guarded_restore_submits_only_the_validated_source(indexer):
+    indexer._es.snapshot.get.return_value = {
+        "snapshots": [
+            {
+                "snapshot": "test_snapshot",
+                "uuid": "expected-uuid",
+                "indices": ["source_index"],
+                "state": "SUCCESS",
+                "shards": {"failed": 0},
+            }
+        ]
+    }
+    indexer.restore(
+        "test_repo",
+        "test_snapshot",
+        "destination",
+        expected_snapshot_uuid="expected-uuid",
+        expected_index="source_index",
+    )
+    body = indexer._es.snapshot.restore.call_args.kwargs["body"]
+    assert body["indices"] == "source_index" and body["ignore_unavailable"] is False

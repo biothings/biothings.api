@@ -8,6 +8,8 @@ from pymongo.collection import Collection
 from config import logger
 from elasticsearch.exceptions import NotFoundError
 
+from .snapshot_lifecycle import repository_operation
+
 
 class _Ele(NamedTuple):  # Cleanup Element
     tag: str
@@ -156,6 +158,11 @@ def delete(collection, element, envs, ignoreErrors=False):
 
 
 def _delete(collection, snapshot, envs, ignoreErrors=False):
+    with repository_operation():
+        return _delete_snapshot(collection, snapshot, envs, ignoreErrors)
+
+
+def _delete_snapshot(collection, snapshot, envs, ignoreErrors=False):
     """
     Delete a single snapshot from the Elasticsearch repository and update the MongoDB collection.
 

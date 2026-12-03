@@ -1,4 +1,5 @@
 from biothings.hub.dataindex.snapshot_repo import Repository
+from biothings.hub.dataindex.snapshot_lifecycle import repository_operation
 
 
 class Snapshot:
@@ -22,16 +23,24 @@ class Snapshot:
         return False
 
     def create(self, indices):
-        self.client.snapshot.create(
-            repository=self.repository.name,
-            snapshot=self.name,
-            body={
-                "indices": indices,
-                "include_global_state": False,
-            },
-        )
+        with repository_operation():
+            self.client.snapshot.create(
+                repository=self.repository.name,
+                snapshot=self.name,
+                body={
+                    "indices": indices,
+                    "include_global_state": False,
+                },
+            )
 
     def state(self):
+        info = self.info()
+        if info:
+            return info["state"]
+        return "MISSING" if self.repository.exists() else "N/A"
+
+    def info(self):
+        """Return the currently registered snapshot's identity and contents."""
         if self.repository.exists():
             snapshots = self.client.snapshot.get(
                 repository=self.repository.name,
@@ -40,13 +49,12 @@ class Snapshot:
             )["snapshots"]
 
             if snapshots:  # [{...}]
-                return snapshots[0]["state"]
-            return "MISSING"
-
-        return "N/A"
+                return snapshots[0]
+        return None
 
     def delete(self):
-        self.client.snapshot.delete(repository=self.repository.name, snapshot=self.name)
+        with repository_operation():
+            self.client.snapshot.delete(repository=self.repository.name, snapshot=self.name)
 
     def __str__(self):
         return f"<Snapshot {self.state()} name='{self.name}' repository={self.repository}>"

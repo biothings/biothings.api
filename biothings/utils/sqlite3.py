@@ -534,7 +534,14 @@ class Collection:
             raise Sqlite3BulkWriteError from integrity_error
         return Sqlite3BulkWriteResult(raw_documents)
 
-    def update_one(self, query, what, upsert=False):
+    def update_one(self, query, what, upsert=False, *, replace_fields=False):
+        """Update a document; replace_fields exactly assigns top-level $set fields.
+
+        The default recursively merges dictionaries and expands dotted paths.
+        Exact replacement keeps the supplied fields and their nested keys literal.
+        """
+        if replace_fields and set(what) != {"$set"}:
+            raise ValueError("replace_fields requires only the $set operator")
         assert len(what) == 1 and (
             "$set" in what or "$unset" in what or "$push" in what
         ), "$set/$unset/$push operators not found"
@@ -544,8 +551,11 @@ class Collection:
                 # parse_dot_fields uses json.dumps internally, we can to make
                 # sure everything is serializable first
                 what = json.loads(json.dumps(what, default=json_serial))
-                what = parse_dot_fields(what["$set"])
-                doc = update_dict_recur(doc, what)
+                if replace_fields:
+                    doc.update(what["$set"])
+                else:
+                    what = parse_dot_fields(what["$set"])
+                    doc = update_dict_recur(doc, what)
             elif "$unset" in what:
                 for keytounset in what["$unset"].keys():
                     doc.pop(keytounset, None)

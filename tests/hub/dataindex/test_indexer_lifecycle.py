@@ -27,7 +27,11 @@ class FakeSrcBuildCollection:
         doc = self._find_stored(query)
         assert doc, f"document not found: {query}"
         for op, changes in update.items():
-            if op == "$push":
+            if op == "$set":
+                for path, value in changes.items():
+                    parent, key = self._ensure_parent(doc, path)
+                    parent[key] = copy.deepcopy(value)
+            elif op == "$push":
                 for path, value in changes.items():
                     parent, key = self._ensure_parent(doc, path)
                     parent.setdefault(key, []).append(copy.deepcopy(value))

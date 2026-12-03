@@ -143,12 +143,15 @@ class ESIndexer:
         number_of_shards=1,
         number_of_replicas=0,
         check_index=True,
+        *,
+        client=None,
         **kwargs,
     ):
+        """Use an existing Elasticsearch client when supplied; otherwise create one."""
         # some old caller may still pass doc_type, we will ignore it here since it's no longer used.
         kwargs.pop("doc_type", None)
         self.es_host = es_host
-        self._es = get_es(es_host, **kwargs)
+        self._es = client if client is not None else get_es(es_host, **kwargs)
         self._host_major_ver = int(self._es.info()["version"]["number"].split(".")[0])
         # the name of the index when ESIndexer is initialized
         self.canonical_index_name = index
@@ -670,6 +673,8 @@ class ESIndexer:
         index_settings=None,
         ignore_index_settings=None,
         include_aliases=True,
+        expected_snapshot_uuid=None,
+        expected_index=None,
     ):
         """Submit a snapshot restore with optional settings and alias controls.
 
@@ -686,6 +691,10 @@ class ESIndexer:
                 omit during restore, such as source-cluster allocation rules.
                 Omitted from the request when None.
             include_aliases (bool): Restore snapshot aliases. Defaults to True.
+            expected_snapshot_uuid (str, optional): Require this exact snapshot
+                identity in the metadata read used to prepare the restore.
+            expected_index (str, optional): Require a complete snapshot containing
+                exactly this source index, before any destination mutation.
 
         Elasticsearch validates the settings. The primary shard count cannot be
         changed with ``index_settings`` or ignored with ``ignore_index_settings``.
@@ -694,7 +703,24 @@ class ESIndexer:
         Returns:
             The Elasticsearch restore response. Recovery may still be running.
         """
-        indices = self.get_indices_from_snapshots(repo_name, snapshot_name)
+        guarded = expected_snapshot_uuid is not None or expected_index is not None
+        if guarded:
+            snapshots = self.get_snapshots(repo_name, snapshot_name)
+            if len(snapshots) != 1 or snapshots[0].get("snapshot") != snapshot_name:
+                raise IndexerException(f"Expected one exact snapshot: {snapshot_name}")
+            metadata = snapshots[0]
+            if expected_snapshot_uuid is not None and metadata.get("uuid") != expected_snapshot_uuid:
+                raise IndexerException(f"Snapshot changed after preflight: {snapshot_name}")
+            indices = metadata.get("indices") or []
+            if (
+                metadata.get("state") != "SUCCESS"
+                or metadata.get("shards", {}).get("failed", 0)
+                or len(indices) != 1
+                or (expected_index is not None and indices != [expected_index])
+            ):
+                raise IndexerException(f"Snapshot contents changed or are incomplete: {snapshot_name}")
+        else:
+            indices = self.get_indices_from_snapshots(repo_name, snapshot_name)
         if not index_name:
             index_name = indices[0]
         indices = ",".join(indices)
@@ -711,8 +737,10 @@ class ESIndexer:
             # this is just about renaming index within snapshot to index_name
             body = {
                 "indices": indices,
-                "rename_replacement": index_name,
-                "ignore_unavailable": True,
+                # Elasticsearch uses Java replacement syntax; index_name is a
+                # literal destination, so '$1' must not become a capture group.
+                "rename_replacement": index_name.replace("\\", "\\\\").replace("$", "\\$"),
+                "ignore_unavailable": not guarded,
                 "rename_pattern": "(.+)",
                 # set to False, snapshots were created without global state anyway.
                 #  In ES8, an error will be raised if set to True
@@ -1352,9 +1380,11 @@ class Collection:
     # a subset of mongo operators
     # for partial document editing
 
-    def _update_one(self, doc, update, *args, **kwargs):
+    def _update_one(self, doc, update, *args, replace_fields=False, **kwargs):
         if args or kwargs:
             raise NotImplementedError()
+        if replace_fields and set(update) != {"$set"}:
+            raise ValueError("replace_fields requires only the $set operator")
 
         if not len(update) == 1:
             raise ValueError("Invalid operator.")
@@ -1370,8 +1400,11 @@ class Collection:
 
         if "$set" in update:
             _update = json.loads(to_json(update["$set"]))
-            _update = parse_dot_fields(_update)
-            doc = update_dict_recur(doc, _update)
+            if replace_fields:
+                doc.update(_update)
+            else:
+                _update = parse_dot_fields(_update)
+                doc = update_dict_recur(doc, _update)
 
         elif "$unset" in update:
             for dotk, v in traverse(doc):
@@ -1404,12 +1437,19 @@ class Collection:
 
         self._write_one(doc)
 
-    def update_one(self, filter, update, upsert=False, *args, **kwargs):
+    def update_one(self, filter, update, upsert=False, *args, replace_fields=False, **kwargs):
+        """Update a document; replace_fields exactly assigns top-level $set fields.
+
+        The default recursively merges dictionaries and expands dotted paths.
+        Exact replacement keeps the supplied fields and their nested keys literal.
+        """
+        if replace_fields and set(update) != {"$set"}:
+            raise ValueError("replace_fields requires only the $set operator")
         doc = self.find_one(filter) or {}
         if not (doc or upsert):
             raise ValueError("No Match.")
 
-        self._update_one(doc, update, *args, **kwargs)
+        self._update_one(doc, update, *args, replace_fields=replace_fields, **kwargs)
 
     def update_many(self, filter, update, upsert=False, *args, **kwargs):
         docs = self.find(filter)
