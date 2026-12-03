@@ -15,9 +15,9 @@ SECRET_WORDS = {"password", "passwd", "secret", "token", "credential", "credenti
 # or a pair of words, eg. access_key (AWS_ACCESS_KEY_ID), api_key (UMLS_API_KEY, apiKey), api_users
 # (HUB_API_USERS: the password hashes of the users who can log in to the Hub API)
 SECRET_PAIRS = ("access_key", "secret_key", "private_key", "api_key", "aws_key", "api_users")
-# credentials in a URL, eg. mongodb://user:password@host
-# Start at a word boundary so the search tries each scheme only once.
-URL_CREDENTIALS = re.compile(r"(?<!\w)(\w+://)[^/\s@]+@")
+# Match the final word character of the scheme and the credentials after ://.
+# Substitution copies the matched scheme suffix back into the URL.
+URL_CREDENTIALS = re.compile(r"(\w://)[^/\s@]+@")
 
 
 @lru_cache(maxsize=4096)  # (the same keys, again and again, in big results)
