@@ -25,6 +25,12 @@ def json_enc_hook(o):
     """The hook passed to msgspec to serialize otherwise non-serializable objects"""
     if isinstance(o, (UserDict, UserList)):
         return o.data  # o.data is the actual dictionary of list to store the data
+    if isinstance(o, int) and not isinstance(o, bool):
+        # msgspec encodes only exact `int` natively and routes subclasses here, e.g.
+        # bson.int64.Int64 (pymongo's decoding of a BSON long).
+        # bool is excluded: bool dict keys must raise so that to_json falls back to
+        # _stringify_keys ("true"/"false"). Returning int(o) would emit "1"/"0".
+        return int(o)
     raise TypeError(f"Type {type(o)} not serializable")
 
 
