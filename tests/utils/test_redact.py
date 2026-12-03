@@ -64,6 +64,13 @@ def test_redact_secrets():
     assert redact_secrets(["text", 1, None]) == ["text", 1, None]
 
 
+def test_redact_url_credentials_in_message():
+    message = "Could not connect to mongodb+srv://user:pass@db.example/hub or https://token@proxy.example."
+    assert redact_secrets(message) == (
+        f"Could not connect to mongodb+srv://{REDACTED}@db.example/hub or https://{REDACTED}@proxy.example."
+    )
+
+
 def test_password_hashes_are_hidden():
     hashed = "pbkdf2_sha256$600000$salt$digest"
     assert redact_secrets({"HUB_API_USERS": {"alice": hashed}}) == {"HUB_API_USERS": {"alice": REDACTED}}

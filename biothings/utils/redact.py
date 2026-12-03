@@ -16,7 +16,8 @@ SECRET_WORDS = {"password", "passwd", "secret", "token", "credential", "credenti
 # (HUB_API_USERS: the password hashes of the users who can log in to the Hub API)
 SECRET_PAIRS = ("access_key", "secret_key", "private_key", "api_key", "aws_key", "api_users")
 # credentials in a URL, eg. mongodb://user:password@host
-URL_CREDENTIALS = re.compile(r"(\w+://)[^/\s@]+@")
+# Start at a word boundary so the search tries each scheme only once.
+URL_CREDENTIALS = re.compile(r"(?<!\w)(\w+://)[^/\s@]+@")
 
 
 @lru_cache(maxsize=4096)  # (the same keys, again and again, in big results)
