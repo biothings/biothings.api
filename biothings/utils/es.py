@@ -143,12 +143,15 @@ class ESIndexer:
         number_of_shards=1,
         number_of_replicas=0,
         check_index=True,
+        *,
+        client=None,
         **kwargs,
     ):
+        """Use an existing Elasticsearch client when supplied; otherwise create one."""
         # some old caller may still pass doc_type, we will ignore it here since it's no longer used.
         kwargs.pop("doc_type", None)
         self.es_host = es_host
-        self._es = get_es(es_host, **kwargs)
+        self._es = client if client is not None else get_es(es_host, **kwargs)
         self._host_major_ver = int(self._es.info()["version"]["number"].split(".")[0])
         # the name of the index when ESIndexer is initialized
         self.canonical_index_name = index
@@ -660,8 +663,64 @@ class ESIndexer:
                 err_msg = e.error
             raise IndexerException("Can't snapshot '%s': %s" % (self._index, err_msg))
 
-    def restore(self, repo_name, snapshot_name, index_name=None, purge=False):
-        indices = self.get_indices_from_snapshots(repo_name, snapshot_name)
+    def restore(
+        self,
+        repo_name,
+        snapshot_name,
+        index_name=None,
+        purge=False,
+        *,
+        index_settings=None,
+        ignore_index_settings=None,
+        include_aliases=True,
+        expected_snapshot_uuid=None,
+        expected_index=None,
+    ):
+        """Submit a snapshot restore with optional settings and alias controls.
+
+        Args:
+            repo_name (str): Repository containing the snapshot.
+            snapshot_name (str): Snapshot to restore.
+            index_name (str, optional): Destination index name. Defaults to the
+                first index in the snapshot.
+            purge (bool): Delete the existing destination index before restoring.
+                Defaults to False.
+            index_settings (dict, optional): Settings to add or override in the
+                restored index. Omitted from the request when None.
+            ignore_index_settings (list[str], optional): Saved index settings to
+                omit during restore, such as source-cluster allocation rules.
+                Omitted from the request when None.
+            include_aliases (bool): Restore snapshot aliases. Defaults to True.
+            expected_snapshot_uuid (str, optional): Require this exact snapshot
+                identity in the metadata read used to prepare the restore.
+            expected_index (str, optional): Require a complete snapshot containing
+                exactly this source index, before any destination mutation.
+
+        Elasticsearch validates the settings. The primary shard count cannot be
+        changed with ``index_settings`` or ignored with ``ignore_index_settings``.
+        Caller-provided settings are not modified.
+
+        Returns:
+            The Elasticsearch restore response. Recovery may still be running.
+        """
+        guarded = expected_snapshot_uuid is not None or expected_index is not None
+        if guarded:
+            snapshots = self.get_snapshots(repo_name, snapshot_name)
+            if len(snapshots) != 1 or snapshots[0].get("snapshot") != snapshot_name:
+                raise IndexerException(f"Expected one exact snapshot: {snapshot_name}")
+            metadata = snapshots[0]
+            if expected_snapshot_uuid is not None and metadata.get("uuid") != expected_snapshot_uuid:
+                raise IndexerException(f"Snapshot changed after preflight: {snapshot_name}")
+            indices = metadata.get("indices") or []
+            if (
+                metadata.get("state") != "SUCCESS"
+                or metadata.get("shards", {}).get("failed", 0)
+                or len(indices) != 1
+                or (expected_index is not None and indices != [expected_index])
+            ):
+                raise IndexerException(f"Snapshot contents changed or are incomplete: {snapshot_name}")
+        else:
+            indices = self.get_indices_from_snapshots(repo_name, snapshot_name)
         if not index_name:
             index_name = indices[0]
         indices = ",".join(indices)
@@ -678,13 +737,20 @@ class ESIndexer:
             # this is just about renaming index within snapshot to index_name
             body = {
                 "indices": indices,
-                "rename_replacement": index_name,
-                "ignore_unavailable": True,
+                # Elasticsearch uses Java replacement syntax; index_name is a
+                # literal destination, so '$1' must not become a capture group.
+                "rename_replacement": index_name.replace("\\", "\\\\").replace("$", "\\$"),
+                "ignore_unavailable": not guarded,
                 "rename_pattern": "(.+)",
                 # set to False, snapshots were created without global state anyway.
                 #  In ES8, an error will be raised if set to True
                 "include_global_state": False,
+                "include_aliases": include_aliases,
             }
+            if index_settings is not None:
+                body["index_settings"] = index_settings
+            if ignore_index_settings is not None:
+                body["ignore_index_settings"] = ignore_index_settings
             return self._es.snapshot.restore(repository=repo_name, snapshot=snapshot_name, body=body)
         except TransportError as e:
             raise IndexerException(
@@ -834,21 +900,51 @@ class ESIndexer:
         return self._es.snapshot.status(repository=repo, snapshot=snapshot)
 
     def get_restore_status(self, index_name=None):
+        """
+        Status of a snapshot's restore into an index: INIT (not started yet), IN_PROGRESS (with its
+        progress), DONE once all its primary shards are restored, or FAILED when one of them can't be
+        assigned to a node (eg. they're all past their disk watermark), with the reason ("reason")
+        """
         index_name = index_name or self._index
-        recov = self._es.indices.recovery(index=index_name)
-        if index_name not in recov:
-            return {"status": "INIT", "progress": "0%"}
-        shards = recov[index_name]["shards"]
-        # get all shards status
-        shards_status = [s["stage"] for s in shards]
-        done = len([s for s in shards_status if s == "DONE"])
-        if set(shards_status) == {"DONE"}:
+        shards = self._es.indices.recovery(index=index_name).get(index_name, {}).get("shards") or []
+        settings = self._es.indices.get_settings(index=index_name)
+        number_of_shards = int(settings[index_name]["settings"]["index"]["number_of_shards"])
+        # recoveries are only listed for the shards assigned to a node: a shard which can't be isn't
+        # listed, and its data is never restored
+        restored = {shard["id"] for shard in shards if shard.get("primary") and shard["stage"] == "DONE"}
+        progress = "%.2f%%" % (len(restored) / number_of_shards * 100)
+        if len(restored) == number_of_shards and all(shard["stage"] == "DONE" for shard in shards):
             return {"status": "DONE", "progress": "100%"}
-        else:
-            return {
-                "status": "IN_PROGRESS",
-                "progress": "%.2f%%" % (done / len(shards_status) * 100),
-            }
+        listed = {shard["id"] for shard in shards if shard.get("primary")}
+        unlisted = [number for number in range(number_of_shards) if number not in listed]
+        if unlisted:
+            reason = self.get_unassigned_reason(index_name, unlisted[0])
+            if reason:
+                return {"status": "FAILED", "progress": progress, "reason": reason}
+        if not shards:
+            return {"status": "INIT", "progress": "0%"}
+        return {"status": "IN_PROGRESS", "progress": progress}
+
+    def get_unassigned_reason(self, index_name, shard):
+        """
+        Why a primary shard of an index can't be assigned to a node (None if it can, eg. it will be soon),
+        as Elasticsearch explains it, eg. "...: the node is above the high watermark cluster setting..."
+        """
+        try:
+            explanation = self._es.cluster.allocation_explain(index=index_name, shard=shard, primary=True)
+        except ApiError:  # eg. assigned meanwhile
+            return None
+        if explanation.get("can_allocate") not in ("no", "no_valid_shard_copy"):
+            return None  # eg. throttled: waiting for other shards
+        reason = explanation.get("allocate_explanation") or "can't be assigned to a node"
+        # what the nodes said (eg. the disk threshold), the first one
+        refusals = [
+            decider["explanation"]
+            for node in explanation.get("node_allocation_decisions") or []
+            for decider in node.get("deciders") or []
+            if decider.get("decision") == "NO"
+        ]
+        return "shard %s: %s%s" % (shard, reason, " (%s)" % refusals[0] if refusals else "")
 
     def get_internal_number_of_replicas(self):
         try:
@@ -925,7 +1021,17 @@ class ESIndexer:
         return self._es.reindex(body=body, **kwargs)
 
     def close(self):
+        """Close the Elasticsearch index. Use :meth:`close_client` to release connections."""
         self._es.indices.close(index=self._index)
+
+    def close_client(self):
+        """Close the underlying Elasticsearch client and its HTTP connections.
+
+        Call this when finished with a client you own, including in a ``finally``
+        block if an operation raises. Clients shared with a backend must remain
+        open while that backend uses them. This does not close the index.
+        """
+        return self._es.close()
 
     def open(self):
         self._es.indices.open(index=self._index)
@@ -1274,9 +1380,11 @@ class Collection:
     # a subset of mongo operators
     # for partial document editing
 
-    def _update_one(self, doc, update, *args, **kwargs):
+    def _update_one(self, doc, update, *args, replace_fields=False, **kwargs):
         if args or kwargs:
             raise NotImplementedError()
+        if replace_fields and set(update) != {"$set"}:
+            raise ValueError("replace_fields requires only the $set operator")
 
         if not len(update) == 1:
             raise ValueError("Invalid operator.")
@@ -1292,8 +1400,11 @@ class Collection:
 
         if "$set" in update:
             _update = json.loads(to_json(update["$set"]))
-            _update = parse_dot_fields(_update)
-            doc = update_dict_recur(doc, _update)
+            if replace_fields:
+                doc.update(_update)
+            else:
+                _update = parse_dot_fields(_update)
+                doc = update_dict_recur(doc, _update)
 
         elif "$unset" in update:
             for dotk, v in traverse(doc):
@@ -1326,12 +1437,19 @@ class Collection:
 
         self._write_one(doc)
 
-    def update_one(self, filter, update, upsert=False, *args, **kwargs):
+    def update_one(self, filter, update, upsert=False, *args, replace_fields=False, **kwargs):
+        """Update a document; replace_fields exactly assigns top-level $set fields.
+
+        The default recursively merges dictionaries and expands dotted paths.
+        Exact replacement keeps the supplied fields and their nested keys literal.
+        """
+        if replace_fields and set(update) != {"$set"}:
+            raise ValueError("replace_fields requires only the $set operator")
         doc = self.find_one(filter) or {}
         if not (doc or upsert):
             raise ValueError("No Match.")
 
-        self._update_one(doc, update, *args, **kwargs)
+        self._update_one(doc, update, *args, replace_fields=replace_fields, **kwargs)
 
     def update_many(self, filter, update, upsert=False, *args, **kwargs):
         docs = self.find(filter)

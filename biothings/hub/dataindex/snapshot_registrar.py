@@ -1,11 +1,11 @@
 import logging
-from datetime import datetime, timezone
+from datetime import datetime
 from time import time
+from uuid import uuid4
 
 from biothings.utils.common import merge, timesofar
 
-# NO CONCURRENT
-# TASK SUPPORT YET
+from .job_registrar import finish_job, metadata_fields, update_one
 
 _map = {
     # "pre": PreSnapshotState,
@@ -42,6 +42,7 @@ class _TaskState:
     def __init__(self, col, _id):
         self._col = col
         self._id = _id
+        self._job_id = uuid4().hex
 
     @classmethod
     def __init_subclass__(cls):
@@ -49,7 +50,10 @@ class _TaskState:
 
     def started(self, **extras):
         timestamp = datetime.now().astimezone()
-        self._col.update(
+        self._started_at = timestamp
+        self._job_id = uuid4().hex
+        update_one(
+            self._col,
             {"_id": self._id},
             {
                 "$push": {
@@ -58,38 +62,33 @@ class _TaskState:
                         "status": "in progress",
                         "step_started_at": timestamp,
                         **extras,
+                        "id": self._job_id,
                     }
                 }
             },
         )
 
     def _finished(self, _doc, _job):
-        doc = self._col.find_one({"_id": self._id})
-        job = doc["jobs"][-1]
-        t0 = job["step_started_at"]
+        def prepare(doc, job):
+            t0 = self._started_at.timestamp()
+            job["time_in_s"] = round(time() - t0, 0)
+            job["time"] = timesofar(t0)
+            snapshot_names = list(_doc.get("snapshot", {})) if self.regx else []
+            if self.regx:
+                merge(doc, _doc)
+            merge(job, _job)
+            return metadata_fields(doc, "snapshot", snapshot_names)
 
-        # New pymongo lib version changed the default configuration value of `tz_aware` to `False` instead of `True`.
-        # Because of that the datetime value read from mongodb was not including the timezone anymore.
-        # The solution is forcing the datetime value to include the UTC timezone when it is missing.
-        # Reference: https://pymongo.readthedocs.io/en/stable/migrate-to-pymongo4.html?highlight=datetime#tz-aware-defaults-to-false
-        if not t0.tzinfo:
-            t0 = t0.replace(tzinfo=timezone.utc)
-        t0 = t0.timestamp()
-
-        job["time_in_s"] = round(time() - t0, 0)
-        job["time"] = timesofar(t0)
-
-        if self.regx:
-            merge(doc, _doc)
-        merge(job, _job)
-
-        self._col.replace_one({"_id": self._id}, doc)
+        finish_job(self._col, self._id, self._job_id, prepare)
 
     def failed(self, dBuild, **dJob):
         self._finished({"snapshot": dBuild}, {"status": "failed", **dJob})
 
     def succeed(self, dBuild, **dJob):
         self._finished({"snapshot": dBuild}, {"status": "success", **dJob})
+
+    def cancelled(self, dBuild, **dJob):
+        self._finished({"snapshot": dBuild}, {"status": "cancelled", **dJob})
 
     def __str__(self):
         return f"<{type(self).__name__} {self._id}>"

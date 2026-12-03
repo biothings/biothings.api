@@ -2,6 +2,7 @@ import asyncio
 import datetime
 import json
 import os
+import re
 from functools import partial
 from typing import Optional
 
@@ -13,6 +14,39 @@ from biothings import config as btconfig
 from biothings.utils.backend import DocESBackend
 from biothings.utils.common import get_random_string
 from biothings.utils.es import IndexerException
+
+
+def installed_index_pattern(alias_name):
+    """
+    The names of the indices installs of data releases restore for an alias (see
+    BiothingsUploader.restore_snapshot()), and of no other index: "<alias>__<snapshot>_<YYYYmmddHHMM>",
+    eg. mydisease_current__disease_20261005_dxjzf63i_202610061015, "_<random>" appended when that was taken
+    """
+    return re.compile(re.escape(alias_name) + r"__.+_\d{12}(_[a-z0-9]{8})?")
+
+
+def installed_indices(idxr, alias_name, exclude=None):
+    """
+    The indices restored by previous installs of data releases for an alias, oldest first, and the other
+    indices found looking for them. They're looked for through the alias (the indices named after it, and
+    the one it points to), but only those named as installs name them are theirs (see
+    installed_index_pattern()): eg. not the one it points to if restored before indices were named so, nor
+    another API's index which an alias named "<alias>__..." points to ("<alias>__*" matches it too). Not
+    exclude (eg. the index just restored)
+    """
+    found = set()
+    for pattern in (alias_name, f"{alias_name}__*"):
+        try:
+            found.update(idxr.get_settings(pattern))  # (an alias: the index it points to)
+        except NotFoundError:
+            pass  # eg. the first install
+    found.discard(exclude)
+    installed_name = installed_index_pattern(alias_name)
+    installed = sorted(name for name in found if installed_name.fullmatch(name))
+    others = sorted(found.difference(installed))
+    if installed:
+        installed = idxr.get_indice_names_by_settings(index=",".join(installed), sort_by_creation_date=True)
+    return installed, others
 
 
 class BiothingsUploader(uploader.BaseSourceUploader):
@@ -210,21 +244,20 @@ class BiothingsUploader(uploader.BaseSourceUploader):
         use_no_downtime_method = kwargs.get("use_no_downtime_method", True)
         append_ts = kwargs.get("append_ts", True)
         if use_no_downtime_method:
-            base_index_name = snapshot_name
+            # named after the alias, so the indices restored by previous installs can be found and deleted
+            # (see update_alias_and_delete_old_indices()): "__", so another alias's indices don't match
+            base_index_name = f"{alias_name}__{snapshot_name}"
             if append_ts:
                 ts = datetime.datetime.now().strftime("%Y%m%d%H%M")
-                base_index_name = f"{snapshot_name}_{ts}"
+                base_index_name = f"{base_index_name}_{ts}"
             if len(base_index_name) >= 255:
                 raise RuntimeError("Deterministic part of index name already too long")
 
             index_name = base_index_name
-            append_random_str = False
-            while True:
-                if append_random_str:
-                    index_name += "_" + get_random_string()
-                    index_name = index_name[:255]  # elasticsearch restriction
-                if not idxr.exists_index(index=index_name):
-                    break
+            # eg. the same snapshot installed again within the same minute: a random suffix (lowercase, as
+            # Elasticsearch requires: see installed_index_pattern())
+            while idxr.exists_index(index=index_name):
+                index_name = (base_index_name + "_" + get_random_string().lower())[:255]  # elasticsearch restriction
         else:
             index_name = alias_name
 
@@ -234,11 +267,10 @@ class BiothingsUploader(uploader.BaseSourceUploader):
 
         def get_status_info():
             try:
-                res = idxr.get_restore_status(index_name)
-                return res
+                return idxr.get_restore_status(index_name)
             except Exception as e:
-                # somethng went wrong, report as failure
-                return {"status": "FAILED %s" % e}
+                # eg. Elasticsearch didn't answer in time: tried again, a few times (see below)
+                return {"status": "ERROR", "reason": "%s: %s" % (type(e).__name__, e)}
 
         async def await_step(job, step: str):
             try:
@@ -259,15 +291,12 @@ class BiothingsUploader(uploader.BaseSourceUploader):
         await await_step(job, "restore")
 
         def update_alias_and_delete_old_indices():
-            # Find indices which starts with snapshot_name, and sort by creation date and order by asc
-            old_indices = []
+            old_indices, others = [], []
             try:
-                old_indices.extend(
-                    idxr.get_indice_names_by_settings(index=alias_name + "*", sort_by_creation_date=True, reverse=False)
-                )
-            except Exception:
-                pass
-            self.logger.debug("Alias '%s' points to '%s'" % (alias_name, old_indices))
+                old_indices, others = installed_indices(idxr, alias_name, exclude=index_name)
+            except Exception as error:
+                self.logger.warning("Can't find the indices restored by previous installs: %s", error)
+            self.logger.debug("Indices restored by previous installs for alias '%s': %s", alias_name, old_indices)
             if index_name in old_indices:
                 self.logger.warning("new index name in old alias, something is not right")
                 self.logger.warning("continuing alias swap despite potential problem")
@@ -295,6 +324,15 @@ class BiothingsUploader(uploader.BaseSourceUploader):
                 old_indices = old_indices[:-number_indexes_to_keep]
             elif number_indexes_to_keep < 0:
                 old_indices = []
+            if others:
+                # eg. the one the alias pointed to, restored before indices were named after it: to delete by hand
+                self.logger.warning(
+                    "Not deleting %s: not named as installs name the indices they restore for alias '%s' "
+                    "(%s__<snapshot>_<time>)",
+                    others,
+                    alias_name,
+                    alias_name,
+                )
 
             try:
                 for rm_idx_name in old_indices:
@@ -307,11 +345,13 @@ class BiothingsUploader(uploader.BaseSourceUploader):
             # restore indexer's replica to original value
             idxr.set_internal_number_of_replicas(original_number_of_replicas)
 
+        errors = 0  # in a row, getting the status of the restore
         while True:
             status_info = get_status_info()
             status = status_info["status"]
             self.logger.info("Recovery status for index '%s': %s" % (index_name, status_info))
-            if status in ["INIT", "IN_PROGRESS"]:
+            errors = errors + 1 if status == "ERROR" else 0
+            if status in ["INIT", "IN_PROGRESS"] or status == "ERROR" and errors < 5:
                 await asyncio.sleep(getattr(btconfig, "MONITOR_SNAPSHOT_DELAY", 60))
             else:
                 if status == "DONE":
@@ -325,9 +365,21 @@ class BiothingsUploader(uploader.BaseSourceUploader):
                         await await_step(job, "alias")
                 else:
                     e = uploader.ResourceError(
-                        "Failed to restore snapshot '%s' on index '%s', status: %s"
-                        % (snapshot_name, idxr._index, status)
+                        "Failed to restore snapshot '%s' on index '%s', status: %s%s"
+                        % (
+                            snapshot_name,
+                            index_name,
+                            status,
+                            " (%s)" % status_info["reason"] if "reason" in status_info else "",
+                        )
                     )
+                    if use_no_downtime_method and status == "FAILED":
+                        # the alias still points to the previous index: the new one is useless, and takes space
+                        self.logger.warning("Deleting index '%s', which couldn't be restored", index_name)
+                        try:
+                            idxr.delete_index(index_name)
+                        except Exception as error:  # (eg. not created at all)
+                            self.logger.warning("Can't delete index '%s': %s", index_name, error)
                     self.logger.error(e)
                     raise e
                 break
