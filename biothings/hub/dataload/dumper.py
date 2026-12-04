@@ -777,9 +777,17 @@ class LastModifiedBaseDumper(BaseDumper):
                 # current data folder doesn't even exist
                 current_localfile = new_localfile
 
+            is_newer_release = self.release != self.current_release
             remote_better = self.remote_is_better(src_url, current_localfile)
-            if force or current_localfile is None or remote_better:
-                new_localfile = os.path.join(self.new_data_folder, filename)
+
+            should_download = (
+                    force or
+                    current_localfile is None or
+                    is_newer_release or
+                    remote_better
+            )
+
+            if should_download:
                 self.to_dump.append({"remote": src_url, "local": new_localfile})
 
 
