@@ -2476,7 +2476,7 @@ class KubernetesJobDumper(BaseDumper):
         - image/tag: (one of podtemplate/image) image to run. tag defaults to "latest".
         - command: (Optional, image only) JSON list that overrides the image's entrypoint.
         - path: (Required) output file path, as mounted in the Hub's container. A release.txt
-            (ISO 8601 timestamp) must sit next to it.
+            (ISO 8601 timestamp) next to it sets the release. Without one, the release is the UTC time of the dump.
         - start_timeout: (Optional, default 900) seconds for the pod to start running.
         - wait_timeout: (Optional, default none) seconds the crawl may run once its pod started.
         - keep_job: (Optional, default false) keep the Job after the dump.
@@ -2831,11 +2831,40 @@ class KubernetesJobDumper(BaseDumper):
             problem = "was not updated"
         raise DumperException(f'Job "{self.job_name}" succeeded but {path} {problem}\n{self._tail_pod_logs()}')
 
+    @staticmethod
+    def _release_time(release):
+        return datetime.fromisoformat(release.replace("Z", "+00:00"))
+
+    @classmethod
+    def _read_release(cls, path):
+        """Return the release held by a release.txt, or None if the file is missing. Raise if it is malformed."""
+        try:
+            with open(path, "r") as fh:
+                release = fh.readline(63).strip()
+        except FileNotFoundError:
+            return None
+        try:
+            cls._release_time(release)
+        except ValueError:
+            raise DumperException(f'{path} must hold an ISO 8601 timestamp, found "{release}"') from None
+        return release
+
+    def _release_file(self):
+        return os.path.join(os.path.dirname(self.get_remote_file()), "release.txt")
+
+    def get_release(self):
+        """
+        Return the release of the new output as an ISO 8601 timestamp: the one in the release.txt
+        next to it, else the current UTC time, as DockerContainerDumper does without a get_version_cmd.
+        Override to take it from elsewhere.
+        """
+        return self._read_release(self._release_file()) or datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+
     def create_todump_list(self, force=False, **kwargs):
         """
-        Run the Job, then compare the release.txt it wrote with the current one.
-        Queue the output file and release.txt for download unless the release is unchanged.
-        Raise if the Job left no new output, or if the new release is older than the dumped one.
+        Run the Job, then queue its output for download, with the release.txt if the crawler wrote one.
+        Queue nothing if the release equals the dumped one. Raise if the Job left no new output,
+        or if the new release is older than the dumped one.
         """
         if self.need_prepare():
             self.prepare_client()
@@ -2845,38 +2874,27 @@ class KubernetesJobDumper(BaseDumper):
         self.wait_for_job_completion()
         self._wait_for_new_output(remote_file, output_before)
 
-        release_filename = os.path.join(os.path.dirname(remote_file), "release.txt")
-        try:
-            with open(release_filename, "r") as fh:
-                next_release = fh.readline(63)
-        except FileNotFoundError:
-            raise DumperException(
-                f'Job "{self.job_name}" succeeded but wrote no {release_filename}\n{self._tail_pod_logs()}'
-            ) from None
+        next_release = self.get_release()
         if not force and self.current_data_folder:
-            existing_release_fn = os.path.join(self.current_data_folder, "release.txt")
-            try:
-                with open(existing_release_fn, "r") as fh:
-                    existing_release = fh.readline(63)
-            except FileNotFoundError:
-                existing_release = None
+            existing_release = self._read_release(os.path.join(self.current_data_folder, "release.txt"))
             if existing_release:
-                ex_rl_dt = datetime.fromisoformat(existing_release.replace("Z", "+00:00"))
-                nxt_rl_dt = datetime.fromisoformat(next_release.replace("Z", "+00:00"))
-                if ex_rl_dt == nxt_rl_dt:
+                existing_time, next_time = self._release_time(existing_release), self._release_time(next_release)
+                if existing_time == next_time:
                     self.to_dump = []
                     return
-                elif ex_rl_dt > nxt_rl_dt:
-                    raise RuntimeError("Crawled release is older than dumped release")
+                if existing_time > next_time:
+                    raise DumperException(
+                        f"Crawled release {next_release} is older than the dumped release {existing_release}"
+                    )
 
         self.release = next_release
-        file_name = os.path.basename(remote_file)
-        new_localfile = os.path.join(self.new_data_folder, file_name)
-        new_release_file = os.path.join(self.new_data_folder, "release.txt")
-        self.to_dump = [
-            {"remote": release_filename, "local": os.path.abspath(new_release_file)},
-            {"remote": remote_file, "local": os.path.abspath(new_localfile)},
-        ]
+        self.to_dump = []
+        release_file = self._release_file()
+        if os.path.exists(release_file):
+            new_release_file = os.path.join(self.new_data_folder, "release.txt")
+            self.to_dump.append({"remote": release_file, "local": os.path.abspath(new_release_file)})
+        new_localfile = os.path.join(self.new_data_folder, os.path.basename(remote_file))
+        self.to_dump.append({"remote": remote_file, "local": os.path.abspath(new_localfile)})
 
     def download(self, remotefile, localfile):
         """Hard link the file from the shared volume into the release folder. Copy if linking fails."""
