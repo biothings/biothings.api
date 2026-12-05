@@ -6,14 +6,20 @@ the API's behavior, which only a real cluster can confirm.
 """
 
 import logging
+import os
 from datetime import datetime, timedelta, timezone
+from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
 
 pytest.importorskip("kubernetes")
 
-from biothings.hub.dataload.dumper import KubernetesJobDumper, KubernetesJobException  # noqa: E402
+from biothings.hub.dataload.dumper import (  # noqa: E402
+    DumperException,
+    KubernetesJobDumper,
+    KubernetesJobException,
+)
 
 
 def condition(kind, status="True", reason=None, message=None):
@@ -71,6 +77,7 @@ class FakeDumper(KubernetesJobDumper):
     SRC_NAME = "ark"
     SRC_URLS = ["k8s://in-cluster?namespace=nde&podtemplate=ark-template&path=/data/ark_crawled/data.ndjson"]
     POLL_INTERVAL = 0
+    OUTPUT_VISIBILITY_TIMEOUT = 0  # no waiting here, the NFS retry has its own test
     # BaseDumper resolves these through the hub database
     current_data_folder = None
     new_data_folder = None
@@ -142,3 +149,131 @@ def test_wait_raises_with_the_reason_and_the_pod_log_tail(build):
 def test_log_tail_comes_from_the_newest_pod(build):
     core = FakeCoreApi(pods=[make_pod("second", age=60), make_pod("first", age=0)], logs={"first": "1", "second": "2"})
     assert build(core=core)._tail_pod_logs() == "2"
+
+
+RELEASE_1 = "2026-12-04T10:00:00Z"
+RELEASE_2 = "2026-12-05T10:00:00Z"
+
+
+def write_release(directory, release):
+    directory.mkdir(parents=True, exist_ok=True)
+    (directory / "release.txt").write_text(release)
+
+
+def write_output(directory, release, content='{"id": 1}\n'):
+    """Write crawler output the way the crawlers do: to a temp file, then rename over the old one."""
+    directory.mkdir(parents=True, exist_ok=True)
+    for name, text in (("data.ndjson", content), ("release.txt", release)):
+        temp = directory / f".{name}.tmp"
+        temp.write_text(text)
+        temp.replace(directory / name)
+
+
+def make_crawl_dumper(build, tmp_path, produce=None, previous=None, dumped=None):
+    """
+    Build a dumper whose Job is replaced by `produce(output_dir)`.
+    previous: release already on the shared volume. dumped: release already in the hub's archive.
+    """
+    output_dir = tmp_path / "crawled"
+    if previous:
+        write_output(output_dir, previous)
+    dumper = build(core=FakeCoreApi(pods=[make_pod("p1")], logs={"p1": "crawler log"}))
+    dumper.DATA_PATH = str(output_dir / "data.ndjson")
+    dumper.new_data_folder = str(tmp_path / "new")
+    if dumped:
+        write_release(tmp_path / "dumped", dumped)
+        dumper.current_data_folder = str(tmp_path / "dumped")
+    dumper.trigger_job = lambda: None
+    dumper.wait_for_job_completion = lambda: produce and produce(output_dir)
+    return dumper
+
+
+def test_stat_output(tmp_path):
+    assert KubernetesJobDumper._stat_output(str(tmp_path / "missing")) is None
+    path = tmp_path / "file"
+    path.write_text("abc")
+    inode, _, size = KubernetesJobDumper._stat_output(str(path))
+    assert (inode, size) == (path.stat().st_ino, 3)
+
+
+def test_new_output_is_queued_for_download(build, tmp_path):
+    dumper = make_crawl_dumper(build, tmp_path, produce=lambda d: write_output(d, RELEASE_1))
+    dumper.create_todump_list()
+    assert dumper.release == RELEASE_1
+    assert [Path(item["local"]).name for item in dumper.to_dump] == ["release.txt", "data.ndjson"]
+
+
+def test_output_replaced_by_rename_is_new_output(build, tmp_path):
+    dumper = make_crawl_dumper(build, tmp_path, previous=RELEASE_1, produce=lambda d: write_output(d, RELEASE_2))
+    dumper.create_todump_list()
+    assert dumper.release == RELEASE_2
+
+
+def test_output_rewritten_in_place_is_new_output(build, tmp_path):
+    def rewrite(directory):
+        for name, text in (("data.ndjson", "{}\n"), ("release.txt", RELEASE_2)):
+            path = directory / name
+            path.write_text(text)
+            stat = path.stat()
+            os.utime(path, ns=(stat.st_atime_ns, stat.st_mtime_ns + 10**9))  # same inode, newer mtime
+
+    dumper = make_crawl_dumper(build, tmp_path, previous=RELEASE_1, produce=rewrite)
+    dumper.create_todump_list()
+    assert dumper.release == RELEASE_2
+
+
+def test_job_that_wrote_nothing_fails_on_a_clean_volume(build, tmp_path):
+    dumper = make_crawl_dumper(build, tmp_path)
+    with pytest.raises(DumperException, match="does not exist") as error:
+        dumper.create_todump_list()
+    assert "crawler log" in str(error.value)
+
+
+def test_job_that_left_the_previous_output_fails(build, tmp_path):
+    dumper = make_crawl_dumper(build, tmp_path, previous=RELEASE_1)
+    with pytest.raises(DumperException, match="was not updated") as error:
+        dumper.create_todump_list()
+    assert "crawler log" in str(error.value)
+
+
+def test_job_that_wrote_an_empty_file_fails(build, tmp_path):
+    dumper = make_crawl_dumper(build, tmp_path, produce=lambda d: write_output(d, RELEASE_1, content=""))
+    with pytest.raises(DumperException, match="is empty"):
+        dumper.create_todump_list()
+
+
+def test_job_that_wrote_no_release_file_fails(build, tmp_path):
+    def only_data(directory):
+        directory.mkdir(parents=True)
+        (directory / "data.ndjson").write_text("{}\n")
+
+    dumper = make_crawl_dumper(build, tmp_path, produce=only_data)
+    with pytest.raises(DumperException, match="release.txt"):
+        dumper.create_todump_list()
+
+
+def test_output_that_becomes_visible_late_is_accepted(build, monkeypatch):
+    """An NFS client can serve stale attributes for up to a minute, so the check retries."""
+    dumper = build()
+    dumper.OUTPUT_VISIBILITY_TIMEOUT = 60
+    answers = iter([None, (1, 2, 0), (1, 2, 3)])
+    monkeypatch.setattr(dumper, "_stat_output", lambda path: next(answers))
+    dumper._wait_for_new_output("/data/data.ndjson", None)
+
+
+def test_unchanged_release_queues_nothing(build, tmp_path):
+    dumper = make_crawl_dumper(build, tmp_path, dumped=RELEASE_1, produce=lambda d: write_output(d, RELEASE_1))
+    dumper.create_todump_list()
+    assert dumper.to_dump == []
+
+
+def test_force_queues_an_unchanged_release(build, tmp_path):
+    dumper = make_crawl_dumper(build, tmp_path, dumped=RELEASE_1, produce=lambda d: write_output(d, RELEASE_1))
+    dumper.create_todump_list(force=True)
+    assert len(dumper.to_dump) == 2
+
+
+def test_release_older_than_the_dumped_one_fails(build, tmp_path):
+    dumper = make_crawl_dumper(build, tmp_path, dumped=RELEASE_2, produce=lambda d: write_output(d, RELEASE_1))
+    with pytest.raises(RuntimeError, match="older"):
+        dumper.create_todump_list()

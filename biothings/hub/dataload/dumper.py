@@ -2494,6 +2494,9 @@ class KubernetesJobDumper(BaseDumper):
     DATA_PATH = None
     WAIT_TIMEOUT = 1800
     POLL_INTERVAL = 5
+    # Seconds to wait for the output to become visible once the Job has ended.
+    # An NFS client (EFS) can serve cached file attributes for up to 60s.
+    OUTPUT_VISIBILITY_TIMEOUT = 65
     KEEP_JOB = False
     # One file download at a time. Does not limit Jobs; see _find_active_job.
     MAX_PARALLEL_DUMP = 1
@@ -2694,24 +2697,71 @@ class KubernetesJobDumper(BaseDumper):
     def remote_is_better(self, remotefile, localfile):
         raise RuntimeError("KubernetesJobDumper does not use remote_is_better, create_todump_list compares releases")
 
+    @staticmethod
+    def _stat_output(path):
+        """
+        Return (inode, mtime_ns, size) of a file, or None if it is missing.
+
+        Open the file instead of calling stat(): opening makes an NFS client revalidate its
+        cached attributes, while stat() can serve stale ones after another pod replaced the file.
+        """
+        try:
+            fd = os.open(path, os.O_RDONLY)
+        except FileNotFoundError:
+            return None
+        try:
+            stat_result = os.fstat(fd)
+        finally:
+            os.close(fd)
+        return stat_result.st_ino, stat_result.st_mtime_ns, stat_result.st_size
+
+    def _wait_for_new_output(self, path, before):
+        """
+        Return once the file at path is non-empty and differs from `before`, its _stat_output
+        taken before the Job started. Raise if that does not happen within OUTPUT_VISIBILITY_TIMEOUT.
+
+        A successful Job proves nothing: a crawler can swallow its own error and exit 0, and the
+        volume still holds the previous run's file. Any write changes the mtime, and replacing
+        the file by rename changes the inode, so an unchanged file was not written by this Job.
+        """
+        deadline = time.monotonic() + self.OUTPUT_VISIBILITY_TIMEOUT
+        while True:
+            after = self._stat_output(path)
+            if after and after[2] > 0 and (before is None or after[:2] != before[:2]):
+                return
+            if time.monotonic() >= deadline:
+                break
+            time.sleep(self.POLL_INTERVAL)
+        if after is None:
+            problem = "does not exist"
+        elif after[2] == 0:
+            problem = "is empty"
+        else:
+            problem = "was not updated"
+        raise DumperException(f'Job "{self.job_name}" succeeded but {path} {problem}\n{self._tail_pod_logs()}')
+
     def create_todump_list(self, force=False, **kwargs):
         """
         Run the Job, then compare the release.txt it wrote with the current one.
         Queue the output file and release.txt for download unless the release is unchanged.
-        Raise if the new release is older than the dumped one.
+        Raise if the Job left no new output, or if the new release is older than the dumped one.
         """
         if self.need_prepare():
             self.prepare_client()
+        remote_file = self.get_remote_file()
+        output_before = self._stat_output(remote_file)
         self.trigger_job()
         self.wait_for_job_completion()
+        self._wait_for_new_output(remote_file, output_before)
 
-        remote_file = self.get_remote_file()
         release_filename = os.path.join(os.path.dirname(remote_file), "release.txt")
-        if not os.path.exists(release_filename):
-            self.to_dump = []
-            return
-        with open(release_filename, "r") as fh:
-            next_release = fh.readline(63)
+        try:
+            with open(release_filename, "r") as fh:
+                next_release = fh.readline(63)
+        except FileNotFoundError:
+            raise DumperException(
+                f'Job "{self.job_name}" succeeded but wrote no {release_filename}\n{self._tail_pod_logs()}'
+            ) from None
         if not force and self.current_data_folder:
             existing_release_fn = os.path.join(self.current_data_folder, "release.txt")
             try:
