@@ -2605,6 +2605,28 @@ class KubernetesJobDumper(BaseDumper):
         template = k8s_client.V1PodTemplateSpec(spec=pod_spec)
         return k8s_client.V1JobSpec(template=template, backoff_limit=1)
 
+    @staticmethod
+    def _job_condition(job, kind):
+        """Return the Job condition of this type if it is True, else None."""
+        for condition in job.status.conditions or []:
+            if condition.type == kind and condition.status == "True":
+                return condition
+        return None
+
+    @classmethod
+    def _job_state(cls, job):
+        """
+        Return "succeeded", "failed" or "running" from the Job conditions.
+
+        Do not read status.failed: it counts failed pods, and a Job that is still
+        retrying has some. Only the Failed condition means Kubernetes gave up.
+        """
+        if cls._job_condition(job, "Complete"):
+            return "succeeded"
+        if cls._job_condition(job, "Failed"):
+            return "failed"
+        return "running"
+
     def _find_active_job(self):
         """
         Return the name of this source's Job that is still running, or None.
@@ -2613,7 +2635,7 @@ class KubernetesJobDumper(BaseDumper):
         label_selector = f"{self.JOB_LABEL_KEY}={self.src_name}"
         jobs = self.client.list_namespaced_job(self.NAMESPACE, label_selector=label_selector)
         for job in jobs.items:
-            if not job.status.succeeded and not job.status.failed:
+            if self._job_state(job) == "running":
                 return job.metadata.name
         return None
 
@@ -2645,8 +2667,9 @@ class KubernetesJobDumper(BaseDumper):
             pods = self.core_client.list_namespaced_pod(self.NAMESPACE, label_selector=f"job-name={self.job_name}")
             if not pods.items:
                 return "(no pod found for job)"
-            pod_name = pods.items[0].metadata.name
-            return self.core_client.read_namespaced_pod_log(pod_name, self.NAMESPACE, tail_lines=tail_lines)
+            # the newest pod is the last attempt, and the one that explains the outcome
+            pod = max(pods.items, key=lambda p: p.metadata.creation_timestamp)
+            return self.core_client.read_namespaced_pod_log(pod.metadata.name, self.NAMESPACE, tail_lines=tail_lines)
         except K8sApiException as e:
             return f"(could not fetch pod logs: {e})"
 
@@ -2654,12 +2677,16 @@ class KubernetesJobDumper(BaseDumper):
         """Block until the Job succeeds. Raise if it fails or WAIT_TIMEOUT passes."""
         waited = 0
         while waited < self.WAIT_TIMEOUT:
-            status = self.client.read_namespaced_job_status(self.job_name, self.NAMESPACE).status
-            if status.succeeded:
+            job = self.client.read_namespaced_job_status(self.job_name, self.NAMESPACE)
+            state = self._job_state(job)
+            if state == "succeeded":
                 self.logger.info('Job "%s" succeeded', self.job_name)
                 return
-            if status.failed:
-                raise KubernetesJobException(f'Job "{self.job_name}" failed: {self._tail_pod_logs()}')
+            if state == "failed":
+                failure = self._job_condition(job, "Failed")
+                raise KubernetesJobException(
+                    f'Job "{self.job_name}" failed ({failure.reason}): {failure.message}\n{self._tail_pod_logs()}'
+                )
             time.sleep(self.POLL_INTERVAL)
             waited += self.POLL_INTERVAL
         raise KubernetesJobException(f'Job "{self.job_name}" did not complete within {self.WAIT_TIMEOUT}s')
