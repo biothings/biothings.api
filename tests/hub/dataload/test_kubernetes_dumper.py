@@ -258,14 +258,9 @@ def test_job_that_wrote_an_empty_file_fails(build, tmp_path):
         dumper.create_todump_list()
 
 
-def test_job_that_wrote_no_release_file_fails(build, tmp_path):
-    def only_data(directory):
-        directory.mkdir(parents=True)
-        (directory / "data.ndjson").write_text("{}\n")
-
-    dumper = make_crawl_dumper(build, tmp_path, produce=only_data)
-    with pytest.raises(DumperException, match="release.txt"):
-        dumper.create_todump_list()
+def write_data_only(directory):
+    directory.mkdir(parents=True, exist_ok=True)
+    (directory / "data.ndjson").write_text("{}\n")
 
 
 def test_output_that_becomes_visible_late_is_accepted(build, monkeypatch):
@@ -291,7 +286,7 @@ def test_force_queues_an_unchanged_release(build, tmp_path):
 
 def test_release_older_than_the_dumped_one_fails(build, tmp_path):
     dumper = make_crawl_dumper(build, tmp_path, dumped=RELEASE_2, produce=lambda d: write_output(d, RELEASE_1))
-    with pytest.raises(RuntimeError, match="older"):
+    with pytest.raises(DumperException, match=f"{RELEASE_1} is older than the dumped release {RELEASE_2}"):
         dumper.create_todump_list()
 
 
@@ -480,3 +475,44 @@ def test_parser_reads_the_optional_params():
 def test_parser_leaves_out_the_unset_optional_params():
     config = kubernetes_source_info_parser("k8s://in-cluster?namespace=n&podtemplate=t&path=/d")
     assert not {"keep_job", "wait_timeout", "start_timeout"} & config.keys()
+
+
+def test_without_a_release_file_the_release_is_the_current_utc_time(build, tmp_path):
+    dumper = make_crawl_dumper(build, tmp_path, produce=write_data_only)
+    dumper.create_todump_list()
+    age = datetime.now(timezone.utc) - dumper._release_time(dumper.release)
+    assert dumper.release.endswith("Z") and timedelta(0) <= age < timedelta(minutes=1)
+    assert [Path(item["local"]).name for item in dumper.to_dump] == ["data.ndjson"]
+
+
+def test_a_timestamp_release_is_newer_than_the_dumped_release(build, tmp_path):
+    dumper = make_crawl_dumper(build, tmp_path, dumped=RELEASE_1, produce=write_data_only)
+    dumper.create_todump_list()
+    assert len(dumper.to_dump) == 1
+
+
+def test_the_release_file_is_stripped(build, tmp_path):
+    dumper = make_crawl_dumper(build, tmp_path, produce=lambda d: write_output(d, RELEASE_1 + "\n"))
+    dumper.create_todump_list()
+    assert dumper.release == RELEASE_1
+
+
+@pytest.mark.parametrize("content", ["", "not a date", "2026-13-45"])
+def test_a_malformed_release_file_fails_naming_the_value(build, tmp_path, content):
+    dumper = make_crawl_dumper(build, tmp_path, produce=lambda d: write_output(d, content))
+    with pytest.raises(DumperException, match="ISO 8601") as error:
+        dumper.create_todump_list()
+    assert f'"{content}"' in str(error.value)
+
+
+def test_a_malformed_dumped_release_fails(build, tmp_path):
+    dumper = make_crawl_dumper(build, tmp_path, dumped="garbage", produce=lambda d: write_output(d, RELEASE_1))
+    with pytest.raises(DumperException, match="garbage"):
+        dumper.create_todump_list()
+
+
+def test_a_subclass_can_supply_the_release(build, tmp_path):
+    dumper = make_crawl_dumper(build, tmp_path, produce=write_data_only)
+    dumper.get_release = lambda: "2030-01-01T00:00:00Z"
+    dumper.create_todump_list()
+    assert dumper.release == "2030-01-01T00:00:00Z"
