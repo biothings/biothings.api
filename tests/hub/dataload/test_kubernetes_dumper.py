@@ -5,6 +5,7 @@ The fakes encode our reading of the Kubernetes API. They check the dumper's logi
 the API's behavior, which only a real cluster can confirm.
 """
 
+import json
 import logging
 import os
 from datetime import datetime, timedelta, timezone
@@ -14,6 +15,9 @@ from types import SimpleNamespace
 import pytest
 
 pytest.importorskip("kubernetes")
+
+from kubernetes import client as k8s_client  # noqa: E402
+from kubernetes.client.rest import ApiException  # noqa: E402
 
 from biothings.hub.dataload.dumper import (  # noqa: E402
     DumperException,
@@ -43,6 +47,7 @@ class FakeBatchApi:
         self.polls = list(polls)  # successive answers of read_namespaced_job_status, the last one repeats
         self.created = []
         self.deleted = []
+        self.create_error = None
 
     def list_namespaced_job(self, namespace, label_selector=None):
         return SimpleNamespace(items=self.jobs)
@@ -51,6 +56,8 @@ class FakeBatchApi:
         return self.polls.pop(0) if len(self.polls) > 1 else self.polls[0]
 
     def create_namespaced_job(self, namespace, body):
+        if self.create_error:
+            raise self.create_error
         self.created.append(body)
 
     def delete_namespaced_job(self, name, namespace, propagation_policy=None):
@@ -62,6 +69,7 @@ class FakeCoreApi:
         self.pods = list(pods)
         self.logs = logs or {}
         self.template = template
+        self.template_error = None
 
     def list_namespaced_pod(self, namespace, label_selector=None):
         return SimpleNamespace(items=self.pods)
@@ -70,6 +78,8 @@ class FakeCoreApi:
         return self.logs[name]
 
     def read_namespaced_pod_template(self, name, namespace):
+        if self.template_error:
+            raise self.template_error
         return self.template
 
 
@@ -277,3 +287,87 @@ def test_release_older_than_the_dumped_one_fails(build, tmp_path):
     dumper = make_crawl_dumper(build, tmp_path, dumped=RELEASE_2, produce=lambda d: write_output(d, RELEASE_1))
     with pytest.raises(RuntimeError, match="older"):
         dumper.create_todump_list()
+
+
+def make_pod_template(restart_policy="Never"):
+    container = k8s_client.V1Container(name="ark", image="ark:1")
+    spec = k8s_client.V1PodSpec(containers=[container], restart_policy=restart_policy)
+    return k8s_client.V1PodTemplate(template=k8s_client.V1PodTemplateSpec(spec=spec))
+
+
+def api_error(status, message):
+    error = ApiException(status=status, reason="reason")
+    error.body = json.dumps({"message": message})
+    return error
+
+
+def test_job_spec_expires_finished_jobs(build):
+    assert build()._job_spec(make_pod_template().template).ttl_seconds_after_finished == 72 * 3600
+
+
+def test_job_spec_has_no_ttl_when_the_job_is_kept(build):
+    dumper = build()
+    dumper.KEEP_JOB = True
+    assert dumper._job_spec(make_pod_template().template).ttl_seconds_after_finished is None
+
+
+def test_trigger_job_clones_the_pod_template(build):
+    batch = FakeBatchApi()
+    dumper = build(batch=batch, core=FakeCoreApi(template=make_pod_template()))
+    dumper.trigger_job()
+    job = batch.created[0]
+    assert dumper.job_name.startswith("ark-template-hub-")
+    assert job.metadata.labels == {KubernetesJobDumper.JOB_LABEL_KEY: "ark"}
+    assert job.spec.ttl_seconds_after_finished == 72 * 3600
+    assert job.spec.template.spec.containers[0].image == "ark:1"
+
+
+@pytest.mark.parametrize(
+    "stored,expected",
+    [("Always", "Never"), (None, "Never"), ("Never", "Never"), ("OnFailure", "OnFailure")],
+)
+def test_trigger_job_makes_the_restart_policy_valid_for_a_job(build, stored, expected):
+    """PodTemplates are stored with restartPolicy defaulted to Always, which a Job rejects."""
+    batch = FakeBatchApi()
+    build(batch=batch, core=FakeCoreApi(template=make_pod_template(stored))).trigger_job()
+    assert batch.created[0].spec.template.spec.restart_policy == expected
+
+
+def test_trigger_job_from_an_image(build):
+    batch = FakeBatchApi()
+    dumper = build(batch=batch)
+    dumper.POD_TEMPLATE_NAME, dumper.JOB_IMAGE, dumper.JOB_COMMAND = None, "ark:1", ["python", "run.py"]
+    dumper.trigger_job()
+    spec = batch.created[0].spec
+    assert spec.template.spec.restart_policy == "Never"
+    assert spec.template.spec.containers[0].command == ["python", "run.py"]
+    assert spec.ttl_seconds_after_finished == 72 * 3600
+
+
+def test_trigger_job_reuses_the_running_job(build):
+    batch = FakeBatchApi()
+    batch.jobs = [make_job(name="ark-hub-0")]
+    dumper = build(batch=batch)
+    dumper.trigger_job()
+    assert dumper.job_name == "ark-hub-0"
+    assert batch.created == []
+
+
+def test_missing_pod_template_is_reported_with_the_api_message(build):
+    core = FakeCoreApi()
+    core.template_error = api_error(404, 'podtemplates "ark-template" not found')
+    with pytest.raises(KubernetesJobException, match='PodTemplate "ark-template".*not found'):
+        build(core=core).trigger_job()
+
+
+def test_rejected_job_is_reported_with_the_api_message(build):
+    batch = FakeBatchApi()
+    batch.create_error = api_error(422, "spec.template.spec.restartPolicy: Unsupported value: Always")
+    with pytest.raises(KubernetesJobException, match="Unsupported value: Always"):
+        build(batch=batch, core=FakeCoreApi(template=make_pod_template())).trigger_job()
+
+
+def test_api_message_falls_back_to_the_reason_when_the_body_is_not_json():
+    error = ApiException(status=502, reason="Bad Gateway")
+    error.body = "<html>"
+    assert KubernetesJobDumper._api_message(error) == "Bad Gateway"

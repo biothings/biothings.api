@@ -2,6 +2,7 @@ import asyncio
 import concurrent.futures
 import email.utils
 import inspect
+import json
 import multiprocessing
 import os
 import os.path
@@ -2498,6 +2499,8 @@ class KubernetesJobDumper(BaseDumper):
     # An NFS client (EFS) can serve cached file attributes for up to 60s.
     OUTPUT_VISIBILITY_TIMEOUT = 65
     KEEP_JOB = False
+    # Seconds a finished Job is kept, so a failed crawl can be inspected. Unset when KEEP_JOB.
+    JOB_TTL = 72 * 3600
     # One file download at a time. Does not limit Jobs; see _find_active_job.
     MAX_PARALLEL_DUMP = 1
 
@@ -2606,7 +2609,39 @@ class KubernetesJobDumper(BaseDumper):
         )
         pod_spec = k8s_client.V1PodSpec(containers=[container], restart_policy="Never")
         template = k8s_client.V1PodTemplateSpec(spec=pod_spec)
-        return k8s_client.V1JobSpec(template=template, backoff_limit=1)
+        return self._job_spec(template)
+
+    def _job_spec(self, template):
+        return k8s_client.V1JobSpec(
+            template=template,
+            backoff_limit=1,
+            # post_dump deletes the Job, but it is skipped on failures, check-only runs and "nothing to dump".
+            # The TTL controller cleans up after those, and after a Hub restart.
+            ttl_seconds_after_finished=None if self.KEEP_JOB else self.JOB_TTL,
+        )
+
+    @staticmethod
+    def _api_message(error):
+        """Return the reason the API server gave. str(error) buries it in the response headers."""
+        try:
+            return json.loads(error.body)["message"]
+        except (TypeError, ValueError, KeyError):
+            return error.reason
+
+    def _read_pod_template(self):
+        """Return the pod template of the PodTemplate, adjusted so that a Job accepts it."""
+        try:
+            pod_template = self.core_client.read_namespaced_pod_template(self.POD_TEMPLATE_NAME, self.NAMESPACE)
+        except K8sApiException as e:
+            raise KubernetesJobException(
+                f'Cannot read PodTemplate "{self.POD_TEMPLATE_NAME}" in namespace "{self.NAMESPACE}": '
+                f"{self._api_message(e)}"
+            ) from e
+        template = pod_template.template
+        # API defaulting stores an omitted restartPolicy as "Always", which Jobs reject with a 422
+        if template.spec.restart_policy not in ("Never", "OnFailure"):
+            template.spec.restart_policy = "Never"
+        return template
 
     @staticmethod
     def _job_condition(job, kind):
@@ -2650,8 +2685,7 @@ class KubernetesJobDumper(BaseDumper):
             self.logger.info('Reusing already-active Job "%s"', self.job_name)
             return
         if self.POD_TEMPLATE_NAME:
-            pod_template = self.core_client.read_namespaced_pod_template(self.POD_TEMPLATE_NAME, self.NAMESPACE)
-            job_spec = k8s_client.V1JobSpec(template=pod_template.template, backoff_limit=1)
+            job_spec = self._job_spec(self._read_pod_template())
         else:
             job_spec = self._build_job_spec_from_image()
         self.job_name = f"{self.POD_TEMPLATE_NAME or self.src_name}-hub-{int(time.time())}"
@@ -2662,7 +2696,10 @@ class KubernetesJobDumper(BaseDumper):
             ),
             spec=job_spec,
         )
-        self.client.create_namespaced_job(self.NAMESPACE, job)
+        try:
+            self.client.create_namespaced_job(self.NAMESPACE, job)
+        except K8sApiException as e:
+            raise KubernetesJobException(f'Cannot create Job "{self.job_name}": {self._api_message(e)}') from e
         self.logger.info('Created Job "%s" from %s', self.job_name, self.POD_TEMPLATE_NAME or "image spec")
 
     def _tail_pod_logs(self, tail_lines=200):
