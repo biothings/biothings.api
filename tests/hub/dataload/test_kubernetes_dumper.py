@@ -92,11 +92,14 @@ class FakeCoreApi:
         self.logs = logs or {}
         self.template = template
         self.template_error = None
+        self.log_error = None
 
     def list_namespaced_pod(self, namespace, label_selector=None):
         return SimpleNamespace(items=self.pods)
 
     def read_namespaced_pod_log(self, name, namespace, tail_lines=None):
+        if self.log_error:
+            raise self.log_error
         return self.logs.get(name, "")
 
     def read_namespaced_pod_template(self, name, namespace):
@@ -739,3 +742,28 @@ def test_a_source_name_with_underscores_gives_valid_names_in_image_mode(build):
     dumper.trigger_job()
     assert dumper.job_name.startswith("ncbi-geo-hub-")
     assert batch.created[0].spec.template.spec.containers[0].name == "ncbi-geo"
+
+
+@pytest.mark.parametrize("error", [api_error(500, "internal error"), ProtocolError("connection reset")])
+def test_a_failed_log_fetch_does_not_hide_why_the_job_failed(build, error):
+    core = FakeCoreApi(pods=[make_pod("p1")])
+    core.log_error = error
+    failed = make_job(condition("Failed", reason="BackoffLimitExceeded", message="gave up"))
+    with pytest.raises(KubernetesJobException, match="gave up") as raised:
+        build(batch=FakeBatchApi([failed]), core=core).wait_for_job_completion()
+    assert "could not fetch pod logs" in str(raised.value)
+
+
+def test_a_connection_error_on_delete_is_logged_and_does_not_raise(build, caplog):
+    batch = FakeBatchApi()
+    batch.delete_error = ProtocolError("connection reset")
+    build(batch=batch)._delete_job()
+    assert "connection reset" in caplog.text
+
+
+def test_a_connection_error_on_delete_does_not_hide_why_the_pod_did_not_start(build, clock):
+    batch = FakeBatchApi([make_job()])
+    batch.delete_error = ProtocolError("connection reset")
+    pod = make_pod("p1", phase="Pending", waiting=waiting_status("InvalidImageName"))
+    with pytest.raises(KubernetesJobException, match="cannot start"):
+        build(batch=batch, core=FakeCoreApi(pods=[pod])).wait_for_job_completion()
