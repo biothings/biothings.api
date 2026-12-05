@@ -2674,7 +2674,9 @@ class KubernetesJobDumper(BaseDumper):
 
     @staticmethod
     def _api_message(error):
-        """Return the reason the API server gave. str(error) buries it in the response headers."""
+        """Return the API server's reason, or the text of a connection error. str(ApiException) buries the reason."""
+        if not isinstance(error, K8sApiException):
+            return str(error)
         try:
             return json.loads(error.body)["message"]
         except (TypeError, ValueError, KeyError):
@@ -2764,8 +2766,8 @@ class KubernetesJobDumper(BaseDumper):
             try:
                 return func(*args, **kwargs)
             except (K8sApiException, UrllibHTTPError) as e:
+                message = self._api_message(e)
                 api_error = isinstance(e, K8sApiException)
-                message = self._api_message(e) if api_error else str(e)
                 if (api_error and e.status not in self.TRANSIENT_API_STATUSES) or attempt == self.API_ATTEMPTS:
                     raise KubernetesJobException(f"Kubernetes API call failed: {message}") from e
                 self.logger.warning(
@@ -2784,8 +2786,9 @@ class KubernetesJobDumper(BaseDumper):
             if pod is None:
                 return "(no pod found for job)"
             return self.core_client.read_namespaced_pod_log(pod.metadata.name, self.NAMESPACE, tail_lines=tail_lines)
-        except K8sApiException as e:
-            return f"(could not fetch pod logs: {e})"
+        except (K8sApiException, UrllibHTTPError) as e:
+            # this text ends up in the error of a failed dump: it must not replace that error
+            return f"(could not fetch pod logs: {self._api_message(e)})"
 
     @staticmethod
     def _waiting_reason(pod):
@@ -2823,8 +2826,8 @@ class KubernetesJobDumper(BaseDumper):
         try:
             self.client.delete_namespaced_job(self.job_name, self.NAMESPACE, propagation_policy="Background")
             self.logger.info('Deleted Job "%s"', self.job_name)
-        except K8sApiException as e:
-            if e.status != 404:
+        except (K8sApiException, UrllibHTTPError) as e:
+            if not (isinstance(e, K8sApiException) and e.status == 404):
                 self.logger.warning('Could not delete Job "%s": %s', self.job_name, self._api_message(e))
 
     def wait_for_job_completion(self):
