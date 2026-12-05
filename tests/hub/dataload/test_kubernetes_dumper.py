@@ -8,6 +8,7 @@ the API's behavior, which only a real cluster can confirm.
 import json
 import logging
 import os
+import time
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from types import SimpleNamespace
@@ -19,11 +20,13 @@ pytest.importorskip("kubernetes")
 from kubernetes import client as k8s_client  # noqa: E402
 from kubernetes.client.rest import ApiException  # noqa: E402
 
+from biothings.hub.dataload import dumper as dumper_module  # noqa: E402
 from biothings.hub.dataload.dumper import (  # noqa: E402
     DumperException,
     KubernetesJobDumper,
     KubernetesJobException,
 )
+from biothings.utils.parsers import kubernetes_source_info_parser  # noqa: E402
 
 
 def condition(kind, status="True", reason=None, message=None):
@@ -36,9 +39,12 @@ def make_job(*conditions, name="ark-hub-1", failed=None):
     return SimpleNamespace(metadata=SimpleNamespace(name=name), status=status)
 
 
-def make_pod(name, age=0):
+def make_pod(name, age=0, phase="Running", conditions=None):
     created = datetime(2026, 1, 1, tzinfo=timezone.utc) + timedelta(seconds=age)
-    return SimpleNamespace(metadata=SimpleNamespace(name=name, creation_timestamp=created))
+    return SimpleNamespace(
+        metadata=SimpleNamespace(name=name, creation_timestamp=created),
+        status=SimpleNamespace(phase=phase, conditions=conditions),
+    )
 
 
 class FakeBatchApi:
@@ -371,3 +377,106 @@ def test_api_message_falls_back_to_the_reason_when_the_body_is_not_json():
     error = ApiException(status=502, reason="Bad Gateway")
     error.body = "<html>"
     assert KubernetesJobDumper._api_message(error) == "Bad Gateway"
+
+
+class FakeClock:
+    """Stands in for the dumper module's `time`. sleep() only moves the clock, so waits cost nothing."""
+
+    def __init__(self):
+        self.now = 0.0
+        self.on_sleep = None
+
+    def monotonic(self):
+        return self.now
+
+    def time(self):
+        return 1_700_000_000 + self.now
+
+    def sleep(self, seconds):
+        self.now += seconds
+        if self.on_sleep:
+            self.on_sleep()
+
+    def __getattr__(self, name):
+        return getattr(time, name)  # strftime and the rest behave as in the real module
+
+
+@pytest.fixture
+def clock(monkeypatch):
+    fake = FakeClock()
+    monkeypatch.setattr(dumper_module, "time", fake)
+    return fake
+
+
+def test_a_pod_that_never_starts_fails_the_dump_and_deletes_the_job(build, clock):
+    batch = FakeBatchApi([make_job()])
+    unschedulable = condition("PodScheduled", status="False", reason="Unschedulable", message="0/3 nodes are available")
+    core = FakeCoreApi(pods=[make_pod("p1", phase="Pending", conditions=[unschedulable])])
+    dumper = build(batch=batch, core=core)
+    dumper.POLL_INTERVAL = 60
+    with pytest.raises(KubernetesJobException, match="did not start within 900s") as error:
+        dumper.wait_for_job_completion()
+    assert "Unschedulable: 0/3 nodes are available" in str(error.value)
+    assert clock.now >= 900
+    assert batch.deleted == ["ark-hub-1"]
+
+
+def test_a_job_without_any_pod_fails_the_dump_after_the_start_timeout(build, clock):
+    dumper = build()
+    dumper.POLL_INTERVAL = 300
+    with pytest.raises(KubernetesJobException, match="no pod was created"):
+        dumper.wait_for_job_completion()
+
+
+def test_a_kept_job_is_not_deleted_when_its_pod_never_starts(build, clock):
+    batch = FakeBatchApi([make_job()])
+    dumper = build(batch=batch, core=FakeCoreApi(pods=[make_pod("p1", phase="Pending")]))
+    dumper.POLL_INTERVAL, dumper.KEEP_JOB = 300, True
+    with pytest.raises(KubernetesJobException):
+        dumper.wait_for_job_completion()
+    assert batch.deleted == []
+
+
+def test_a_crawl_can_run_for_hours_when_no_wait_timeout_is_set(build, clock):
+    polls = [make_job()] * 10 + [make_job(condition("Complete"))]
+    dumper = build(batch=FakeBatchApi(polls), core=FakeCoreApi(pods=[make_pod("p1")]))
+    dumper.POLL_INTERVAL = 3600
+    dumper.wait_for_job_completion()
+    assert clock.now == 10 * 3600
+
+
+def test_wait_timeout_counts_from_the_pod_start(build, clock):
+    pod = make_pod("p1", phase="Pending")
+    clock.on_sleep = lambda: setattr(pod.status, "phase", "Running") if clock.now >= 600 else None
+    dumper = build(batch=FakeBatchApi([make_job()]), core=FakeCoreApi(pods=[pod]))
+    dumper.POLL_INTERVAL, dumper.WAIT_TIMEOUT = 300, 1200
+    with pytest.raises(KubernetesJobException, match="still running after 1200s"):
+        dumper.wait_for_job_completion()
+    assert clock.now >= 600 + 1200
+
+
+def test_a_job_does_not_retry(build):
+    assert build()._job_spec(make_pod_template().template).backoff_limit == 0
+
+
+def test_timeouts_come_from_the_source_url(build, monkeypatch):
+    url = "k8s://in-cluster?namespace=nde&podtemplate=t&path=/d&start_timeout=120&wait_timeout=7200"
+    monkeypatch.setattr(FakeDumper, "SRC_URLS", [url])
+    dumper = build()
+    assert (dumper.START_TIMEOUT, dumper.WAIT_TIMEOUT) == (120, 7200)
+
+
+def test_timeouts_default_when_the_source_url_omits_them(build):
+    dumper = build()
+    assert (dumper.START_TIMEOUT, dumper.WAIT_TIMEOUT) == (900, None)
+
+
+def test_parser_reads_the_optional_params():
+    url = "k8s://in-cluster?namespace=n&podtemplate=t&path=/d&start_timeout=60&wait_timeout=600&keep_job=true"
+    config = kubernetes_source_info_parser(url)
+    assert (config["start_timeout"], config["wait_timeout"], config["keep_job"]) == (60, 600, True)
+
+
+def test_parser_leaves_out_the_unset_optional_params():
+    config = kubernetes_source_info_parser("k8s://in-cluster?namespace=n&podtemplate=t&path=/d")
+    assert not {"keep_job", "wait_timeout", "start_timeout"} & config.keys()

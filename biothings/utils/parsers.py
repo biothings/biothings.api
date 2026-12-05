@@ -129,10 +129,10 @@ def kubernetes_source_info_parser(url):
     Parse a k8s:// url into KubernetesJobDumper parameters.
 
     :param url: one of
-        k8s://CONNECTION_NAME?namespace=NAMESPACE&podtemplate=POD_TEMPLATE_NAME&path=/path/to/file&wait_timeout=1800&keep_job=false  # NOQA
+        k8s://CONNECTION_NAME?namespace=NAMESPACE&podtemplate=POD_TEMPLATE_NAME&path=/path/to/file&start_timeout=900&wait_timeout=21600&keep_job=false  # NOQA
         k8s://CONNECTION_NAME?namespace=NAMESPACE&image=IMAGE&tag=TAG&command=["python","run.py"]&path=/path/to/file  # NOQA
         CONNECTION_NAME must be a key of KUBERNETES_CONFIG.
-    :return: dict of parameters. keep_job and wait_timeout are left out when unset.
+    :return: dict of parameters. keep_job, wait_timeout and start_timeout are left out when unset.
     """
     parsed = urlparse(url)
     query = dict(parse_qsl(parsed.query))
@@ -147,6 +147,9 @@ def kubernetes_source_info_parser(url):
     wait_timeout = query.get("wait_timeout")
     if wait_timeout:
         wait_timeout = int(wait_timeout)
+    start_timeout = query.get("start_timeout")
+    if start_timeout:
+        start_timeout = int(start_timeout)
     if not image_tag:
         image_tag = "latest"
     job_image = image and f"{image}:{image_tag}" or None
@@ -159,9 +162,9 @@ def kubernetes_source_info_parser(url):
         "connection_name": parsed.netloc,
         "keep_job": keep_job,
         "wait_timeout": wait_timeout,
+        "start_timeout": start_timeout,
     }
-    if keep_job is None:
-        source_config.pop("keep_job")
-    if wait_timeout is None:
-        source_config.pop("wait_timeout")
+    for optional in ("keep_job", "wait_timeout", "start_timeout"):
+        if source_config[optional] is None:
+            del source_config[optional]
     return source_config

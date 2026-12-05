@@ -2467,7 +2467,7 @@ class KubernetesJobDumper(BaseDumper):
     KUBERNETES_HOST overrides the connection named in the src_url (same role as DOCKER_HOST).
 
     The data_url should match one of:
-        k8s://CONNECTION_NAME?namespace=NAMESPACE&podtemplate=POD_TEMPLATE_NAME&path=/path/to/file&wait_timeout=1800&keep_job=false  # NOQA
+        k8s://CONNECTION_NAME?namespace=NAMESPACE&podtemplate=POD_TEMPLATE_NAME&path=/path/to/file&wait_timeout=21600&keep_job=false  # NOQA
         k8s://CONNECTION_NAME?namespace=NAMESPACE&image=IMAGE&tag=TAG&command=["python","run.py"]&path=/path/to/file  # NOQA
 
     Supported params:
@@ -2477,7 +2477,8 @@ class KubernetesJobDumper(BaseDumper):
         - command: (Optional, image only) JSON list that overrides the image's entrypoint.
         - path: (Required) output file path, as mounted in the Hub's container. A release.txt
             (ISO 8601 timestamp) must sit next to it.
-        - wait_timeout: (Optional, default 1800) seconds to wait for the Job.
+        - start_timeout: (Optional, default 900) seconds for the pod to start running.
+        - wait_timeout: (Optional, default none) seconds the crawl may run once its pod started.
         - keep_job: (Optional, default false) keep the Job after the dump.
 
     Ex:
@@ -2493,7 +2494,14 @@ class KubernetesJobDumper(BaseDumper):
     JOB_IMAGE = None
     JOB_COMMAND = None
     DATA_PATH = None
-    WAIT_TIMEOUT = 1800
+    # Seconds the Job's pod has to start running: node provisioning plus image pull.
+    # DockerContainerDumper.TIMEOUT plays the same role for container start.
+    START_TIMEOUT = 900
+    # Seconds the crawl may run once its pod started. None waits as long as it takes, like the
+    # Docker exec does: some crawls last hours.
+    WAIT_TIMEOUT = None
+    # Like DockerContainerDumper, a failed run fails the dump and the next scheduled run tries again.
+    BACKOFF_LIMIT = 0
     POLL_INTERVAL = 5
     # Seconds to wait for the output to become visible once the Job has ended.
     # An NFS client (EFS) can serve cached file attributes for up to 60s.
@@ -2584,6 +2592,8 @@ class KubernetesJobDumper(BaseDumper):
             raise DumperException('Either "podtemplate" or "image" must be defined in the data plugin manifest')
         self.JOB_COMMAND = self.source_config.get("command")
         self.set_data_path()
+        if self.source_config.get("start_timeout"):
+            self.START_TIMEOUT = self.source_config["start_timeout"]
         if self.source_config.get("wait_timeout"):
             self.WAIT_TIMEOUT = self.source_config["wait_timeout"]
         if "keep_job" in self.source_config:
@@ -2614,7 +2624,7 @@ class KubernetesJobDumper(BaseDumper):
     def _job_spec(self, template):
         return k8s_client.V1JobSpec(
             template=template,
-            backoff_limit=1,
+            backoff_limit=self.BACKOFF_LIMIT,
             # post_dump deletes the Job, but it is skipped on failures, check-only runs and "nothing to dump".
             # The TTL controller cleans up after those, and after a Hub restart.
             ttl_seconds_after_finished=None if self.KEEP_JOB else self.JOB_TTL,
@@ -2702,21 +2712,55 @@ class KubernetesJobDumper(BaseDumper):
             raise KubernetesJobException(f'Cannot create Job "{self.job_name}": {self._api_message(e)}') from e
         self.logger.info('Created Job "%s" from %s', self.job_name, self.POD_TEMPLATE_NAME or "image spec")
 
+    def _newest_pod(self):
+        """Return the Job's newest pod, the last attempt and the one that explains the outcome, or None."""
+        pods = self.core_client.list_namespaced_pod(self.NAMESPACE, label_selector=f"job-name={self.job_name}")
+        return max(pods.items, key=lambda p: p.metadata.creation_timestamp, default=None)
+
     def _tail_pod_logs(self, tail_lines=200):
         try:
-            pods = self.core_client.list_namespaced_pod(self.NAMESPACE, label_selector=f"job-name={self.job_name}")
-            if not pods.items:
+            pod = self._newest_pod()
+            if pod is None:
                 return "(no pod found for job)"
-            # the newest pod is the last attempt, and the one that explains the outcome
-            pod = max(pods.items, key=lambda p: p.metadata.creation_timestamp)
             return self.core_client.read_namespaced_pod_log(pod.metadata.name, self.NAMESPACE, tail_lines=tail_lines)
         except K8sApiException as e:
             return f"(could not fetch pod logs: {e})"
 
+    @staticmethod
+    def _pod_diagnosis(pod):
+        """Return one line on why a pod has not started: its phase and the conditions that are not met."""
+        if pod is None:
+            return "no pod was created"
+        unmet = [f"{c.type}: {c.reason}: {c.message}" for c in pod.status.conditions or [] if c.status != "True"]
+        diagnosis = f'pod "{pod.metadata.name}" is {pod.status.phase}'
+        return f"{diagnosis} ({'; '.join(unmet)})" if unmet else diagnosis
+
+    def _delete_job(self):
+        """
+        Delete this run's Job unless KEEP_JOB is set. A failed delete is logged, not raised,
+        so it cannot hide the dump's own outcome. For a finished Job the TTL cleans up anyway.
+        """
+        if not self.job_name or self.KEEP_JOB:
+            return
+        try:
+            self.client.delete_namespaced_job(self.job_name, self.NAMESPACE, propagation_policy="Background")
+            self.logger.info('Deleted Job "%s"', self.job_name)
+        except K8sApiException as e:
+            if e.status != 404:
+                self.logger.warning('Could not delete Job "%s": %s', self.job_name, self._api_message(e))
+
     def wait_for_job_completion(self):
-        """Block until the Job succeeds. Raise if it fails or WAIT_TIMEOUT passes."""
-        waited = 0
-        while waited < self.WAIT_TIMEOUT:
+        """
+        Block until the Job ends. Raise if it fails, if its pod does not start within
+        START_TIMEOUT, or if the crawl runs longer than WAIT_TIMEOUT.
+
+        A pod that never starts is deleted with its Job. Left alone it stays Pending, and
+        the next run would reattach to it. A crawl that is merely slow keeps running, and
+        the next run reattaches to it.
+        """
+        waiting_since = time.monotonic()
+        running_since = None
+        while True:
             job = self.client.read_namespaced_job_status(self.job_name, self.NAMESPACE)
             state = self._job_state(job)
             if state == "succeeded":
@@ -2727,9 +2771,19 @@ class KubernetesJobDumper(BaseDumper):
                 raise KubernetesJobException(
                     f'Job "{self.job_name}" failed ({failure.reason}): {failure.message}\n{self._tail_pod_logs()}'
                 )
+            now = time.monotonic()
+            if running_since is None:
+                pod = self._newest_pod()
+                if pod is not None and pod.status.phase != "Pending":
+                    running_since = now
+                elif now - waiting_since >= self.START_TIMEOUT:
+                    self._delete_job()
+                    raise KubernetesJobException(
+                        f'Job "{self.job_name}" did not start within {self.START_TIMEOUT}s: {self._pod_diagnosis(pod)}'
+                    )
+            elif self.WAIT_TIMEOUT is not None and now - running_since >= self.WAIT_TIMEOUT:
+                raise KubernetesJobException(f'Job "{self.job_name}" still running after {self.WAIT_TIMEOUT}s')
             time.sleep(self.POLL_INTERVAL)
-            waited += self.POLL_INTERVAL
-        raise KubernetesJobException(f'Job "{self.job_name}" did not complete within {self.WAIT_TIMEOUT}s')
 
     def remote_is_better(self, remotefile, localfile):
         raise RuntimeError("KubernetesJobDumper does not use remote_is_better, create_todump_list compares releases")
@@ -2836,10 +2890,4 @@ class KubernetesJobDumper(BaseDumper):
     def post_dump(self, *args, **kwargs):
         """Delete the Job unless KEEP_JOB is set."""
         super().post_dump(*args, **kwargs)
-        if self.job_name and not self.KEEP_JOB:
-            try:
-                self.client.delete_namespaced_job(self.job_name, self.NAMESPACE, propagation_policy="Background")
-                self.logger.info('Deleted Job "%s"', self.job_name)
-            except K8sApiException as e:
-                if e.status != 404:
-                    raise
+        self._delete_job()
