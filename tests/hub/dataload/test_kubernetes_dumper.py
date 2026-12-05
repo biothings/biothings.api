@@ -39,11 +39,17 @@ def make_job(*conditions, name="ark-hub-1", failed=None):
     return SimpleNamespace(metadata=SimpleNamespace(name=name), status=status)
 
 
-def make_pod(name, age=0, phase="Running", conditions=None):
+def waiting_status(reason, message="details"):
+    """container_statuses of a pod whose container is waiting for `reason`."""
+    state = SimpleNamespace(waiting=SimpleNamespace(reason=reason, message=message))
+    return [SimpleNamespace(name="ark", state=state)]
+
+
+def make_pod(name, age=0, phase="Running", conditions=None, waiting=None):
     created = datetime(2026, 1, 1, tzinfo=timezone.utc) + timedelta(seconds=age)
     return SimpleNamespace(
         metadata=SimpleNamespace(name=name, creation_timestamp=created),
-        status=SimpleNamespace(phase=phase, conditions=conditions),
+        status=SimpleNamespace(phase=phase, conditions=conditions, container_statuses=waiting),
     )
 
 
@@ -516,3 +522,131 @@ def test_a_subclass_can_supply_the_release(build, tmp_path):
     dumper.get_release = lambda: "2030-01-01T00:00:00Z"
     dumper.create_todump_list()
     assert dumper.release == "2030-01-01T00:00:00Z"
+
+
+@pytest.mark.parametrize("reason", ["InvalidImageName", "CreateContainerConfigError"])
+def test_a_permanent_container_error_fails_at_once_and_deletes_the_job(build, clock, reason):
+    batch = FakeBatchApi([make_job()])
+    pod = make_pod("p1", phase="Pending", waiting=waiting_status(reason, "bad image"))
+    dumper = build(batch=batch, core=FakeCoreApi(pods=[pod]))
+    dumper.POLL_INTERVAL = 60
+    with pytest.raises(KubernetesJobException, match="cannot start") as error:
+        dumper.wait_for_job_completion()
+    assert f"{reason}: bad image" in str(error.value)
+    assert clock.now == 0
+    assert batch.deleted == ["ark-hub-1"]
+
+
+def test_an_image_pull_error_fails_once_it_outlasts_the_grace_period(build, clock):
+    pod = make_pod("p1", phase="Pending", waiting=waiting_status("ImagePullBackOff"))
+    batch = FakeBatchApi([make_job()])
+    dumper = build(batch=batch, core=FakeCoreApi(pods=[pod]))
+    dumper.POLL_INTERVAL = 60
+    with pytest.raises(KubernetesJobException, match="cannot start"):
+        dumper.wait_for_job_completion()
+    assert clock.now == dumper.PULL_ERROR_GRACE
+    assert batch.deleted == ["ark-hub-1"]
+
+
+def test_an_image_pull_error_that_clears_does_not_fail_the_dump(build, clock):
+    pod = make_pod("p1", phase="Pending", waiting=waiting_status("ErrImagePull"))
+
+    def recover():
+        if clock.now >= 120:
+            pod.status.phase, pod.status.container_statuses = "Running", None
+
+    clock.on_sleep = recover
+    polls = [make_job()] * 4 + [make_job(condition("Complete"))]
+    dumper = build(batch=FakeBatchApi(polls), core=FakeCoreApi(pods=[pod]))
+    dumper.POLL_INTERVAL = 60
+    dumper.wait_for_job_completion()
+
+
+def test_the_pull_error_grace_period_restarts_when_the_error_clears_for_a_while(build, clock):
+    pod = make_pod("p1", phase="Pending", waiting=waiting_status("ImagePullBackOff"))
+
+    def alternate():
+        reason = "ContainerCreating" if 240 <= clock.now < 300 else "ImagePullBackOff"
+        pod.status.container_statuses = waiting_status(reason)
+
+    clock.on_sleep = alternate
+    dumper = build(batch=FakeBatchApi([make_job()]), core=FakeCoreApi(pods=[pod]))
+    dumper.POLL_INTERVAL = 60
+    with pytest.raises(KubernetesJobException, match="cannot start"):
+        dumper.wait_for_job_completion()
+    assert clock.now == 300 + dumper.PULL_ERROR_GRACE
+
+
+@pytest.fixture
+def kube_config(monkeypatch):
+    """Replace the kubeconfig loaders. Each sets a host named after its context on the Configuration it gets."""
+
+    def load_kube_config(config_file=None, context=None, client_configuration=None):
+        client_configuration.host = f"https://{context}"
+
+    def load_incluster_config(client_configuration=None):
+        client_configuration.host = "https://in-cluster"
+
+    monkeypatch.setattr(dumper_module.k8s_config, "load_kube_config", load_kube_config)
+    monkeypatch.setattr(dumper_module.k8s_config, "load_incluster_config", load_incluster_config)
+    connections = {"one": {"context": "one"}, "two": {"context": "two"}, "here": {"in_cluster": True}}
+    config = SimpleNamespace(KUBERNETES_HOST=None, KUBERNETES_CONFIG=connections, DATA_ARCHIVE_ROOT="/archive")
+    monkeypatch.setattr(dumper_module, "btconfig", config)
+    return config
+
+
+def unprepared_dumper(tmp_path, connection):
+    class Dumper(FakeDumper):
+        SRC_URLS = [f"k8s://{connection}?namespace=nde&podtemplate=t&path=/d"]
+
+    dumper = Dumper(log_folder=str(tmp_path))
+    dumper._state["logger"] = logging.getLogger(__name__)
+    return dumper
+
+
+def test_both_apis_share_one_client_built_on_a_private_configuration(kube_config, tmp_path):
+    dumper = unprepared_dumper(tmp_path, "one")
+    api_client = dumper.client.api_client
+    assert dumper.core_client.api_client is api_client
+    assert api_client.configuration.host == "https://one"
+    assert k8s_client.Configuration.get_default_copy().host != "https://one"
+
+
+def test_dumpers_on_different_connections_each_reach_their_own_cluster(kube_config, tmp_path):
+    one, two = unprepared_dumper(tmp_path, "one"), unprepared_dumper(tmp_path, "two")
+    one.prepare_client()
+    two.prepare_client()
+    # the core client of the first used to be built after the second had loaded its connection
+    assert one.core_client.api_client.configuration.host == "https://one"
+    assert two.core_client.api_client.configuration.host == "https://two"
+
+
+def test_the_in_cluster_connection_is_loaded_the_same_way(kube_config, tmp_path):
+    dumper = unprepared_dumper(tmp_path, "here")
+    assert dumper.client.api_client.configuration.host == "https://in-cluster"
+
+
+def test_kubernetes_host_overrides_the_connection_in_the_url(kube_config, tmp_path):
+    kube_config.KUBERNETES_HOST = "two"
+    dumper = unprepared_dumper(tmp_path, "one")
+    assert dumper.client.api_client.configuration.host == "https://two"
+
+
+def test_an_unknown_connection_is_reported(kube_config, tmp_path):
+    with pytest.raises(KubernetesJobException, match='"nowhere"'):
+        unprepared_dumper(tmp_path, "nowhere").prepare_client()
+
+
+def test_asking_for_the_core_client_first_prepares_both(kube_config, tmp_path):
+    dumper = unprepared_dumper(tmp_path, "one")
+    assert dumper.core_client is not None
+    assert dumper._state["client"] is not None
+
+
+def test_releasing_the_clients_closes_the_connection_pool(build):
+    dumper = build()
+    closed = []
+    dumper._state["api_client"] = SimpleNamespace(close=lambda: closed.append(True))
+    dumper.release_client()
+    assert closed == [True]
+    assert [dumper._state[key] for key in ("client", "core_client", "api_client")] == [None, None, None]

@@ -2502,6 +2502,12 @@ class KubernetesJobDumper(BaseDumper):
     WAIT_TIMEOUT = None
     # Like DockerContainerDumper, a failed run fails the dump and the next scheduled run tries again.
     BACKOFF_LIMIT = 0
+    # Container waiting reasons that never clear on their own: fail at once.
+    FATAL_WAITING_REASONS = {"InvalidImageName", "CreateContainerConfigError"}
+    # An image pull failure can be a registry hiccup, which clears, or a wrong tag or a missing
+    # platform, which does not. Fail if it lasts this many seconds.
+    PULL_ERROR_REASONS = {"ErrImagePull", "ImagePullBackOff"}
+    PULL_ERROR_GRACE = 300
     POLL_INTERVAL = 5
     # Seconds to wait for the output to become visible once the Job has ended.
     # An NFS client (EFS) can serve cached file attributes for up to 60s.
@@ -2521,16 +2527,16 @@ class KubernetesJobDumper(BaseDumper):
 
     def init_state(self):
         super().init_state()
-        # CoreV1Api: reads PodTemplates and pod logs. Kept in _state so __getstate__
-        # blanks it before pickling, like "client".
+        # "client" is BatchV1Api (Jobs). CoreV1Api reads PodTemplates and pod logs. Both share one
+        # ApiClient, which owns the connection pool. Kept in _state so __getstate__ blanks them
+        # before pickling.
         self._state["core_client"] = None
+        self._state["api_client"] = None
 
     @property
     def core_client(self):
         if not self._state["core_client"]:
-            if self.need_prepare():
-                self.prepare_client()
-            self._state["core_client"] = k8s_client.CoreV1Api()
+            self.prepare_client()
         return self._state["core_client"]
 
     @property
@@ -2558,25 +2564,36 @@ class KubernetesJobDumper(BaseDumper):
             raise DumperException("SRC_URLS list is empty")
         elif len(self.__class__.SRC_URLS) > 1:
             raise DumperException("SRC_URLS list should contain only one source url string")
-        if not self._state["client"]:
+        if not (self._state["client"] and self._state["core_client"]):
             connection_name = btconfig.KUBERNETES_HOST or self.source_config["connection_name"]
             k8s_connection = btconfig.KUBERNETES_CONFIG.get(connection_name)
             if not k8s_connection:
                 raise KubernetesJobException(f'No KUBERNETES_CONFIG entry for connection "{connection_name}"')
+            # Load into this dumper's own Configuration. Without client_configuration, the loaders replace
+            # the process-wide default, and any API client built later would talk to whichever
+            # connection was loaded last.
+            configuration = k8s_client.Configuration()
             if k8s_connection.get("in_cluster"):
-                k8s_config.load_incluster_config()
+                k8s_config.load_incluster_config(client_configuration=configuration)
             else:
                 k8s_config.load_kube_config(
                     config_file=k8s_connection.get("kubeconfig_path"),
                     context=k8s_connection.get("context"),
+                    client_configuration=configuration,
                 )
-            self._state["client"] = k8s_client.BatchV1Api()
+            api_client = k8s_client.ApiClient(configuration)
+            self._state["api_client"] = api_client
+            self._state["client"] = k8s_client.BatchV1Api(api_client)
+            self._state["core_client"] = k8s_client.CoreV1Api(api_client)
         self.prepare_dumper_params()
         return self._state["client"]
 
     def release_client(self):
+        if self._state["api_client"]:
+            self._state["api_client"].close()
         self._state["client"] = None
         self._state["core_client"] = None
+        self._state["api_client"] = None
 
     def prepare_dumper_params(self):
         """
@@ -2727,13 +2744,30 @@ class KubernetesJobDumper(BaseDumper):
             return f"(could not fetch pod logs: {e})"
 
     @staticmethod
+    def _waiting_reason(pod):
+        """Return the reason a container of the pod is waiting for, or None."""
+        for status in (pod and pod.status.container_statuses) or []:
+            if status.state and status.state.waiting:
+                return status.state.waiting.reason
+        return None
+
+    @staticmethod
     def _pod_diagnosis(pod):
-        """Return one line on why a pod has not started: its phase and the conditions that are not met."""
+        """Return one line on why a pod has not started: its phase, unmet conditions and waiting containers."""
         if pod is None:
             return "no pod was created"
-        unmet = [f"{c.type}: {c.reason}: {c.message}" for c in pod.status.conditions or [] if c.status != "True"]
+        problems = [f"{c.type}: {c.reason}: {c.message}" for c in pod.status.conditions or [] if c.status != "True"]
+        for status in pod.status.container_statuses or []:
+            if status.state and status.state.waiting:
+                waiting = status.state.waiting
+                problems.append(f'container "{status.name}" is waiting: {waiting.reason}: {waiting.message}')
         diagnosis = f'pod "{pod.metadata.name}" is {pod.status.phase}'
-        return f"{diagnosis} ({'; '.join(unmet)})" if unmet else diagnosis
+        return f"{diagnosis} ({'; '.join(problems)})" if problems else diagnosis
+
+    def _fail_to_start(self, pod, why):
+        """Delete the Job, whose pod will not start, and raise. Left alone, the next run would reattach to it."""
+        self._delete_job()
+        raise KubernetesJobException(f'Job "{self.job_name}" {why}: {self._pod_diagnosis(pod)}')
 
     def _delete_job(self):
         """
@@ -2754,12 +2788,12 @@ class KubernetesJobDumper(BaseDumper):
         Block until the Job ends. Raise if it fails, if its pod does not start within
         START_TIMEOUT, or if the crawl runs longer than WAIT_TIMEOUT.
 
-        A pod that never starts is deleted with its Job. Left alone it stays Pending, and
-        the next run would reattach to it. A crawl that is merely slow keeps running, and
-        the next run reattaches to it.
+        A pod that cannot start is deleted with its Job, see _fail_to_start. A crawl that is
+        merely slow keeps running, and the next run reattaches to it.
         """
         waiting_since = time.monotonic()
         running_since = None
+        pull_error_since = None
         while True:
             job = self.client.read_namespaced_job_status(self.job_name, self.NAMESPACE)
             state = self._job_state(job)
@@ -2776,11 +2810,18 @@ class KubernetesJobDumper(BaseDumper):
                 pod = self._newest_pod()
                 if pod is not None and pod.status.phase != "Pending":
                     running_since = now
-                elif now - waiting_since >= self.START_TIMEOUT:
-                    self._delete_job()
-                    raise KubernetesJobException(
-                        f'Job "{self.job_name}" did not start within {self.START_TIMEOUT}s: {self._pod_diagnosis(pod)}'
-                    )
+                else:
+                    reason = self._waiting_reason(pod)
+                    if reason in self.PULL_ERROR_REASONS:
+                        pull_error_since = now if pull_error_since is None else pull_error_since
+                    else:
+                        pull_error_since = None
+                    if reason in self.FATAL_WAITING_REASONS or (
+                        pull_error_since is not None and now - pull_error_since >= self.PULL_ERROR_GRACE
+                    ):
+                        self._fail_to_start(pod, "cannot start")
+                    if now - waiting_since >= self.START_TIMEOUT:
+                        self._fail_to_start(pod, f"did not start within {self.START_TIMEOUT}s")
             elif self.WAIT_TIMEOUT is not None and now - running_since >= self.WAIT_TIMEOUT:
                 raise KubernetesJobException(f'Job "{self.job_name}" still running after {self.WAIT_TIMEOUT}s')
             time.sleep(self.POLL_INTERVAL)
