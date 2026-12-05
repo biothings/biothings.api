@@ -93,11 +93,13 @@ class FakeCoreApi:
         self.template = template
         self.template_error = None
         self.log_error = None
+        self.tail_lines = None  # as asked by the last read_namespaced_pod_log
 
     def list_namespaced_pod(self, namespace, label_selector=None):
         return SimpleNamespace(items=self.pods)
 
     def read_namespaced_pod_log(self, name, namespace, tail_lines=None):
+        self.tail_lines = tail_lines
         if self.log_error:
             raise self.log_error
         return self.logs.get(name, "")
@@ -767,3 +769,45 @@ def test_a_connection_error_on_delete_does_not_hide_why_the_pod_did_not_start(bu
     pod = make_pod("p1", phase="Pending", waiting=waiting_status("InvalidImageName"))
     with pytest.raises(KubernetesJobException, match="cannot start"):
         build(batch=batch, core=FakeCoreApi(pods=[pod])).wait_for_job_completion()
+
+
+def test_the_log_tail_length_comes_from_the_class_setting(build):
+    core = FakeCoreApi(pods=[make_pod("p1")])
+    dumper = build(core=core)
+    dumper.LOG_TAIL_LINES = 7
+    dumper._tail_pod_logs()
+    assert core.tail_lines == 7
+    dumper._tail_pod_logs(tail_lines=3)
+    assert core.tail_lines == 3
+
+
+@pytest.fixture
+def base_post_dump(monkeypatch):
+    """BaseDumper.post_dump needs the hub database. Replace it, and let a test make it fail."""
+    outcome = {"error": None}
+
+    def post_dump(self, *args, **kwargs):
+        if outcome["error"]:
+            raise outcome["error"]
+
+    monkeypatch.setattr(dumper_module.BaseDumper, "post_dump", post_dump)
+    return outcome
+
+
+def test_post_dump_deletes_the_job_then_releases_the_clients(build, base_post_dump):
+    batch = FakeBatchApi()
+    dumper = build(batch=batch)
+    closed = []
+    dumper._state["api_client"] = SimpleNamespace(close=lambda: closed.append(True))
+    dumper.post_dump()
+    assert batch.deleted == ["ark-hub-1"]
+    assert closed == [True]
+    assert dumper._state["client"] is None
+
+
+def test_post_dump_releases_the_clients_even_when_it_fails(build, base_post_dump):
+    base_post_dump["error"] = RuntimeError("sanity check failed")
+    dumper = build()
+    with pytest.raises(RuntimeError, match="sanity check failed"):
+        dumper.post_dump()
+    assert dumper._state["client"] is None

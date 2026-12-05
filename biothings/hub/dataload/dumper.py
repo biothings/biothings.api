@@ -2780,12 +2780,14 @@ class KubernetesJobDumper(BaseDumper):
         pods = self.core_client.list_namespaced_pod(self.NAMESPACE, label_selector=f"job-name={self.job_name}")
         return max(pods.items, key=lambda p: p.metadata.creation_timestamp, default=None)
 
-    def _tail_pod_logs(self, tail_lines=LOG_TAIL_LINES):
+    def _tail_pod_logs(self, tail_lines=None):
         try:
             pod = self._newest_pod()
             if pod is None:
                 return "(no pod found for job)"
-            return self.core_client.read_namespaced_pod_log(pod.metadata.name, self.NAMESPACE, tail_lines=tail_lines)
+            return self.core_client.read_namespaced_pod_log(
+                pod.metadata.name, self.NAMESPACE, tail_lines=tail_lines or self.LOG_TAIL_LINES
+            )
         except (K8sApiException, UrllibHTTPError) as e:
             # this text ends up in the error of a failed dump: it must not replace that error
             return f"(could not fetch pod logs: {self._api_message(e)})"
@@ -2995,6 +2997,9 @@ class KubernetesJobDumper(BaseDumper):
             shutil.copy(remotefile, localfile)
 
     def post_dump(self, *args, **kwargs):
-        """Delete the Job unless KEEP_JOB is set."""
-        super().post_dump(*args, **kwargs)
-        self._delete_job()
+        """Delete the Job unless KEEP_JOB is set. The clients have no other use after this, so release them."""
+        try:
+            super().post_dump(*args, **kwargs)
+            self._delete_job()
+        finally:
+            self.release_client()
