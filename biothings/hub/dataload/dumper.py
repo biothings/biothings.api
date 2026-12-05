@@ -35,6 +35,7 @@ except ImportError:
 try:
     from kubernetes import client as k8s_client, config as k8s_config
     from kubernetes.client.rest import ApiException as K8sApiException
+    from urllib3.exceptions import HTTPError as UrllibHTTPError
 
     kubernetes_avail = True
 except ImportError:
@@ -2448,7 +2449,20 @@ class KubernetesJobDumper(BaseDumper):
     output from a volume shared by the Hub and the Job's pod (typically a ReadWriteMany PVC).
 
     Counterpart of DockerContainerDumper. That one execs a command in a remote container
-    and pulls the file over the Docker API; this one needs no file transfer.
+    and pulls the file over the Docker API; this one needs no file transfer. It follows the
+    same rules: no retries, no limit on the crawl, and a dump that produced no new output fails.
+
+    The Job must write the file at `path`. The volume keeps the previous run's file, and a crawler
+    can exit 0 after swallowing its own error, so a Job that ends without a new, non-empty file
+    fails the dump, with the end of the pod's output in the error.
+
+    A finished Job is deleted after the dump, or after JOB_TTL if the dump did not get that far.
+    A Hub restart does not lose a crawl: the next run reattaches to the Job still running.
+    Each crawl holds one thread of the Hub's thread pool, sized by HUB_MAX_WORKERS, until its Job ends.
+
+    The Hub's ServiceAccount needs these rules in the Job's namespace:
+        - batch: jobs: get, list, create, delete. jobs/status: get.
+        - core: pods, pods/log: get, list. podtemplates: get.
 
     The Job's pod spec comes from one of:
         - podtemplate: clone an existing core/v1 PodTemplate. Image, command, resources and
@@ -2508,6 +2522,11 @@ class KubernetesJobDumper(BaseDumper):
     # platform, which does not. Fail if it lasts this many seconds.
     PULL_ERROR_REASONS = {"ErrImagePull", "ImagePullBackOff"}
     PULL_ERROR_GRACE = 300
+    # API statuses worth retrying: throttling and server-side errors. A 403 or a 404 will not change.
+    TRANSIENT_API_STATUSES = {429, 500, 502, 503, 504}
+    API_ATTEMPTS = 5
+    # Lines of pod output kept in the logs and in error messages.
+    LOG_TAIL_LINES = 200
     POLL_INTERVAL = 5
     # Seconds to wait for the output to become visible once the Job has ended.
     # An NFS client (EFS) can serve cached file attributes for up to 60s.
@@ -2630,7 +2649,7 @@ class KubernetesJobDumper(BaseDumper):
         if not self.JOB_IMAGE:
             raise DumperException('"image" must be defined when "podtemplate" is not')
         container = k8s_client.V1Container(
-            name=self.src_name,
+            name=self._dns_label(self.src_name),
             image=self.JOB_IMAGE,
             command=self.JOB_COMMAND,
         )
@@ -2646,6 +2665,12 @@ class KubernetesJobDumper(BaseDumper):
             # The TTL controller cleans up after those, and after a Hub restart.
             ttl_seconds_after_finished=None if self.KEEP_JOB else self.JOB_TTL,
         )
+
+    @staticmethod
+    def _dns_label(name, limit=63):
+        """Return name as a Kubernetes object name: lowercase alphanumerics and "-", at most `limit` long."""
+        label = re.sub(r"[^a-z0-9-]+", "-", name.lower()).strip("-")
+        return label[:limit].rstrip("-") or "job"
 
     @staticmethod
     def _api_message(error):
@@ -2715,7 +2740,8 @@ class KubernetesJobDumper(BaseDumper):
             job_spec = self._job_spec(self._read_pod_template())
         else:
             job_spec = self._build_job_spec_from_image()
-        self.job_name = f"{self.POD_TEMPLATE_NAME or self.src_name}-hub-{int(time.time())}"
+        suffix = f"-hub-{int(time.time())}"
+        self.job_name = self._dns_label(self.POD_TEMPLATE_NAME or self.src_name, 63 - len(suffix)) + suffix
         job = k8s_client.V1Job(
             metadata=k8s_client.V1ObjectMeta(
                 name=self.job_name,
@@ -2729,12 +2755,30 @@ class KubernetesJobDumper(BaseDumper):
             raise KubernetesJobException(f'Cannot create Job "{self.job_name}": {self._api_message(e)}') from e
         self.logger.info('Created Job "%s" from %s', self.job_name, self.POD_TEMPLATE_NAME or "image spec")
 
+    def _call_api(self, func, *args, **kwargs):
+        """
+        Call the API, retrying the failures that can clear. A crawl can run for hours,
+        and one failed poll must not abandon it.
+        """
+        for attempt in range(1, self.API_ATTEMPTS + 1):
+            try:
+                return func(*args, **kwargs)
+            except (K8sApiException, UrllibHTTPError) as e:
+                api_error = isinstance(e, K8sApiException)
+                message = self._api_message(e) if api_error else str(e)
+                if (api_error and e.status not in self.TRANSIENT_API_STATUSES) or attempt == self.API_ATTEMPTS:
+                    raise KubernetesJobException(f"Kubernetes API call failed: {message}") from e
+                self.logger.warning(
+                    "Kubernetes API call failed (%s), attempt %d of %d", message, attempt, self.API_ATTEMPTS
+                )
+                time.sleep(self.POLL_INTERVAL)
+
     def _newest_pod(self):
         """Return the Job's newest pod, the last attempt and the one that explains the outcome, or None."""
         pods = self.core_client.list_namespaced_pod(self.NAMESPACE, label_selector=f"job-name={self.job_name}")
         return max(pods.items, key=lambda p: p.metadata.creation_timestamp, default=None)
 
-    def _tail_pod_logs(self, tail_lines=200):
+    def _tail_pod_logs(self, tail_lines=LOG_TAIL_LINES):
         try:
             pod = self._newest_pod()
             if pod is None:
@@ -2795,10 +2839,11 @@ class KubernetesJobDumper(BaseDumper):
         running_since = None
         pull_error_since = None
         while True:
-            job = self.client.read_namespaced_job_status(self.job_name, self.NAMESPACE)
+            job = self._call_api(self.client.read_namespaced_job_status, self.job_name, self.NAMESPACE)
             state = self._job_state(job)
             if state == "succeeded":
-                self.logger.info('Job "%s" succeeded', self.job_name)
+                # the Job is deleted after the dump, and its logs with it
+                self.logger.info('Job "%s" succeeded. Last output:\n%s', self.job_name, self._tail_pod_logs())
                 return
             if state == "failed":
                 failure = self._job_condition(job, "Failed")
@@ -2807,7 +2852,7 @@ class KubernetesJobDumper(BaseDumper):
                 )
             now = time.monotonic()
             if running_since is None:
-                pod = self._newest_pod()
+                pod = self._call_api(self._newest_pod)
                 if pod is not None and pod.status.phase != "Pending":
                     running_since = now
                 else:

@@ -8,6 +8,7 @@ the API's behavior, which only a real cluster can confirm.
 import json
 import logging
 import os
+import re
 import time
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
@@ -19,6 +20,7 @@ pytest.importorskip("kubernetes")
 
 from kubernetes import client as k8s_client  # noqa: E402
 from kubernetes.client.rest import ApiException  # noqa: E402
+from urllib3.exceptions import ProtocolError  # noqa: E402
 
 from biothings.hub.dataload import dumper as dumper_module  # noqa: E402
 from biothings.hub.dataload.dumper import (  # noqa: E402
@@ -60,12 +62,18 @@ class FakeBatchApi:
         self.created = []
         self.deleted = []
         self.create_error = None
+        self.delete_error = None
+        self.calls = 0  # read_namespaced_job_status calls
 
     def list_namespaced_job(self, namespace, label_selector=None):
         return SimpleNamespace(items=self.jobs)
 
     def read_namespaced_job_status(self, name, namespace):
-        return self.polls.pop(0) if len(self.polls) > 1 else self.polls[0]
+        self.calls += 1
+        poll = self.polls.pop(0) if len(self.polls) > 1 else self.polls[0]
+        if isinstance(poll, Exception):
+            raise poll
+        return poll
 
     def create_namespaced_job(self, namespace, body):
         if self.create_error:
@@ -73,6 +81,8 @@ class FakeBatchApi:
         self.created.append(body)
 
     def delete_namespaced_job(self, name, namespace, propagation_policy=None):
+        if self.delete_error:
+            raise self.delete_error
         self.deleted.append(name)
 
 
@@ -87,7 +97,7 @@ class FakeCoreApi:
         return SimpleNamespace(items=self.pods)
 
     def read_namespaced_pod_log(self, name, namespace, tail_lines=None):
-        return self.logs[name]
+        return self.logs.get(name, "")
 
     def read_namespaced_pod_template(self, name, namespace):
         if self.template_error:
@@ -650,3 +660,82 @@ def test_releasing_the_clients_closes_the_connection_pool(build):
     dumper.release_client()
     assert closed == [True]
     assert [dumper._state[key] for key in ("client", "core_client", "api_client")] == [None, None, None]
+
+
+def test_a_transient_api_error_does_not_abandon_the_crawl(build):
+    batch = FakeBatchApi(
+        [api_error(503, "unavailable"), ProtocolError("connection reset"), make_job(condition("Complete"))]
+    )
+    build(batch=batch).wait_for_job_completion()
+    assert batch.calls == 3
+
+
+def test_a_persistent_api_error_fails_the_dump_after_the_last_attempt(build):
+    batch = FakeBatchApi([api_error(503, "unavailable")])
+    with pytest.raises(KubernetesJobException, match="Kubernetes API call failed: unavailable"):
+        build(batch=batch).wait_for_job_completion()
+    assert batch.calls == KubernetesJobDumper.API_ATTEMPTS
+
+
+@pytest.mark.parametrize("status,message", [(403, "forbidden"), (404, "jobs not found")])
+def test_an_api_error_that_cannot_clear_is_not_retried(build, status, message):
+    batch = FakeBatchApi([api_error(status, message), make_job(condition("Complete"))])
+    with pytest.raises(KubernetesJobException, match=message):
+        build(batch=batch).wait_for_job_completion()
+    assert batch.calls == 1
+
+
+def test_the_end_of_the_pod_output_is_logged_when_the_job_succeeds(build, caplog):
+    caplog.set_level(logging.INFO)
+    core = FakeCoreApi(pods=[make_pod("p1")], logs={"p1": "crawled 35 records"})
+    build(batch=FakeBatchApi([make_job(condition("Complete"))]), core=core).wait_for_job_completion()
+    assert "crawled 35 records" in caplog.text
+
+
+def test_deleting_the_job_tolerates_a_missing_job(build):
+    batch = FakeBatchApi()
+    batch.delete_error = api_error(404, "not found")
+    build(batch=batch)._delete_job()
+
+
+def test_a_failed_delete_is_logged_and_does_not_raise(build, caplog):
+    batch = FakeBatchApi()
+    batch.delete_error = api_error(403, "jobs is forbidden")
+    build(batch=batch)._delete_job()
+    assert "jobs is forbidden" in caplog.text
+
+
+def test_a_kept_job_is_not_deleted(build):
+    batch = FakeBatchApi()
+    dumper = build(batch=batch)
+    dumper.KEEP_JOB = True
+    dumper._delete_job()
+    assert batch.deleted == []
+
+
+@pytest.mark.parametrize(
+    "name,expected",
+    [("NCBI_GEO", "ncbi-geo"), ("a__b..c", "a-b-c"), ("-edge-", "edge"), ("___", "job"), ("a" * 80, "a" * 63)],
+)
+def test_dns_label(name, expected):
+    assert KubernetesJobDumper._dns_label(name) == expected
+
+
+def test_a_long_pod_template_name_still_gives_a_valid_job_name(build):
+    batch = FakeBatchApi()
+    dumper = build(batch=batch, core=FakeCoreApi(template=make_pod_template()))
+    dumper.POD_TEMPLATE_NAME = "crawler-" + "x" * 90
+    dumper.trigger_job()
+    assert len(dumper.job_name) <= 63
+    assert re.fullmatch(r"[a-z0-9]([-a-z0-9]*[a-z0-9])?", dumper.job_name)
+    assert re.search(r"-hub-\d+$", dumper.job_name)
+
+
+def test_a_source_name_with_underscores_gives_valid_names_in_image_mode(build):
+    batch = FakeBatchApi()
+    dumper = build(batch=batch)
+    dumper.src_name = "NCBI_GEO"
+    dumper.POD_TEMPLATE_NAME, dumper.JOB_IMAGE = None, "geo:1"
+    dumper.trigger_job()
+    assert dumper.job_name.startswith("ncbi-geo-hub-")
+    assert batch.created[0].spec.template.spec.containers[0].name == "ncbi-geo"
