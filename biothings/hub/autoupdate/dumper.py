@@ -1,6 +1,8 @@
 import json
 import os
 import re
+from datetime import timezone
+from email.utils import parsedate_to_datetime
 from functools import partial
 from urllib.parse import urljoin, urlparse
 
@@ -160,11 +162,30 @@ class BiothingsDumper(HTTPDumper):
     def anonymous_download(self, remoteurl, localfile, headers=None):
         headers = headers or {}
         res = super(BiothingsDumper, self).download(remoteurl, localfile, headers=headers)
-        # use S3 metadata to set local mtime
-        # we add 1 second to make sure we wouldn't download remoteurl again
-        # because remote is older by just a few milliseconds
-        lastmodified = int(res.headers["x-amz-meta-lastmodified"]) + 1
-        os.utime(localfile, (lastmodified, lastmodified))
+        if res is None:
+            return None
+
+        lastmodified: int | float | None = None
+        legacy_mtime = res.headers.get("x-amz-meta-lastmodified")
+        if legacy_mtime is not None:
+            try:
+                lastmodified = int(legacy_mtime)
+            except (TypeError, ValueError):
+                self.logger.warning("Ignoring malformed x-amz-meta-lastmodified header")
+
+        if lastmodified is None and (header := res.headers.get("Last-Modified")) is not None:
+            try:
+                modified = parsedate_to_datetime(header)
+                if modified.tzinfo is None:
+                    modified = modified.replace(tzinfo=timezone.utc)
+                lastmodified = modified.timestamp()
+            except (TypeError, ValueError, OverflowError):
+                self.logger.warning("Ignoring malformed Last-Modified header")
+
+        if lastmodified is not None:
+            # Add one second to avoid re-downloading due to timestamp rounding.
+            lastmodified += 1
+            os.utime(localfile, (lastmodified, lastmodified))
         return res
 
     def auth_download(self, bucket_name, key, localfile, headers=None):
