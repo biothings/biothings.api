@@ -1,3 +1,7 @@
+v1.3.1 (2026/12/10)
+    biothings.web improvements:
+        - Fixed `allow_null` and `always_list` matching a field to a nested object whenever the field's name started with the object's path, even without a dot after it. `allow_null` added an empty `""` key inside each object it named, and a field such as `genomic_pos_hg19` added a stray `_hg19` key inside `genomic_pos`. With `dotfield`, the object was also reported as `null` next to its own fields. ([#501](https://github.com/biothings/biothings.api/pull/501))
+
 v1.3.0 (2026/12/03)
     Highlights:
         - Run registered Hub commands and custom hooks from BioThings Studio or the new `biothings-cli hub` command group. ([#488](https://github.com/biothings/biothings.api/pull/488))
