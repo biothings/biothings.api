@@ -774,6 +774,9 @@ class LastModifiedBaseDumper(BaseDumper):
         """
         raise NotImplementedError("Implement me in sub-class")
 
+    def _check_remote_file(self, url, current_file):
+        return self.remote_is_better(url, current_file), None
+
     def create_todump_list(self, force=False):
         assert isinstance(self.__class__.SRC_URLS, List), "SRC_URLS should be a list"
         assert self.__class__.SRC_URLS, "SRC_URLS list is empty"
@@ -788,15 +791,10 @@ class LastModifiedBaseDumper(BaseDumper):
                 current_localfile = new_localfile
 
             is_newer_release = self.release != self.current_release
-            remote_better = self.remote_is_better(src_url, current_localfile)
+            remote_better, _ = self._check_remote_file(src_url, current_localfile)
 
-            should_download = (
-                    force or
-                    current_localfile is None or
-                    is_newer_release or
-                    remote_better
-            )
-
+            # Populate every file in a changed release until file reuse is supported.
+            should_download = force or current_localfile is None or is_newer_release or remote_better
             if should_download:
                 self.to_dump.append({"remote": src_url, "local": new_localfile})
 
@@ -1025,34 +1023,62 @@ class LastModifiedHTTPDumper(HTTPDumper, LastModifiedBaseDumper):
     # with a list of URLs only, without any information
     # about the local filename to store data in
 
-    def remote_is_better(self, remotefile, localfile) -> bool:
-        try:
-            local_stat = os.stat(localfile)
-        except (FileNotFoundError, TypeError):
-            return True
-        if not stat.S_ISREG(local_stat.st_mode):
-            return True
-        res = self.client.head(remotefile, allow_redirects=True)
-        if res.status_code == 405:
-            # The server disallows HEAD for this URL, but may still support GET.
-            return True
-        if res.status_code != 200:
-            # The check couldn't establish the remote file's state. Let dump()
-            # record the failed check without queuing a GET on that basis.
-            raise DumperException(f"Unexpected HEAD response for '{remotefile}' (HTTP {res.status_code})")
-        remote_etag = res.headers.get(self.ETAG)
-        if remote_etag and not remote_etag.startswith("W/") and self._is_s3_response(res):
+    def _check_remote_file(self, url, current_file):
+        check = self.remote_is_better
+        if getattr(check, "__func__", None) is LastModifiedHTTPDumper.remote_is_better:
+            return self._check_http_file(url, current_file)
+        # Respect custom overrides, which may only return a Boolean.
+        result = check(url, current_file)
+        if isinstance(result, tuple):
+            return result
+        return result, None
+
+    def _check_remote_etag(self, response: requests.Response, remotefile, localfile) -> Optional[bool]:
+        """Return the ETag download decision from a successful HEAD, or None if unavailable."""
+        remote_etag = response.headers.get(self.ETAG)
+        if remote_etag and not remote_etag.startswith("W/"):
             saved_etag = self._get_saved_etag(remotefile, localfile)
             # No saved strong validator: download once to establish a baseline.
             if not saved_etag or saved_etag.startswith("W/"):
                 return True
             return remote_etag != saved_etag
+        return None
+
+    def remote_is_better(self, remotefile, localfile) -> bool:
+        needs_download, _ = self._check_http_file(remotefile, localfile)
+        return needs_download
+
+    def _check_http_file(self, remotefile, localfile) -> Tuple[bool, Optional[str]]:
+        """Return whether to download and the verified S3 ETag match, if any."""
+        try:
+            local_stat = os.stat(localfile)
+        except (FileNotFoundError, TypeError):
+            return True, None
+        if not stat.S_ISREG(local_stat.st_mode):
+            return True, None
+        res = self.client.head(remotefile, allow_redirects=True)
+        if res.status_code == 405:
+            # The server disallows HEAD for this URL, but may still support GET.
+            return True, None
+        if res.status_code != 200:
+            # The check couldn't establish the remote file's state. Let dump()
+            # record the failed check without queuing a GET on that basis.
+            raise DumperException(f"Unexpected HEAD response for '{remotefile}' (HTTP {res.status_code})")
+
+        etag_needs_download = None
+
+        # check tags for S3 files
+        if self._is_s3_response(res):
+            etag_needs_download = self._check_remote_etag(res, remotefile, localfile)
+        if etag_needs_download is not None:
+            matched_etag = None if etag_needs_download else res.headers[self.ETAG]
+            return etag_needs_download, matched_etag
         if self.__class__.LAST_MODIFIED not in res.headers:
             self.logger.warning(
                 "Header '%s' doesn't exist, defaulting to re-downloading the remote data ..."
                 % self.__class__.LAST_MODIFIED
             )
-            return True
+            return True, None
         # In accordance with RFC 7231
         # The reason we are not using strptime is that it's locale sensitive
         # and changing locale and then changing it back is not thread safe.
@@ -1071,9 +1097,9 @@ class LastModifiedHTTPDumper(HTTPDumper, LastModifiedBaseDumper):
                 "Remote file '%s' is newer (remote: %s, local: %s)"
                 % (remotefile, remote_lastmodified, local_lastmodified)
             )
-            return True
+            return True, None
         else:
-            return False
+            return False, None
 
     def set_release(self):
         url = self.__class__.SRC_URLS[-1]

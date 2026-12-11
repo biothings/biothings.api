@@ -163,7 +163,7 @@ async def test_save_get_etag_in_parent_and_reload_next_run(http_dumper, monkeypa
     next_run.prepare_src_dump()
     next_run.client = Mock(spec=requests.Session)
     next_run.client.head.return_value = http_response(etag='"get-version"')
-    assert next_run.remote_is_better(REMOTE, localfile) is False
+    assert next_run._check_remote_file(REMOTE, localfile) == (False, '"get-version"')
 
 
 @pytest.mark.asyncio
@@ -274,6 +274,22 @@ async def test_metadata_failure_releases_download_slot(http_dumper):
         await instance._download_done(job, REMOTE, localfile, semaphore)
     assert not semaphore.locked()
     instance.post_download.assert_not_called()
+
+
+@pytest.mark.parametrize(
+    "release,remote_better,should_download", [("v1", False, False), ("v1", True, True), ("v2", False, True)]
+)
+def test_http_planner_accepts_boolean_override(http_dumper, monkeypatch, release, remote_better, should_download):
+    instance, localfile = http_dumper
+    monkeypatch.setattr(LastModifiedHTTPDumper, "SRC_URLS", [REMOTE])
+    instance.set_release = Mock()
+    instance.remote_is_better = Mock(return_value=remote_better)
+    instance.release = release
+
+    instance.create_todump_list()
+
+    instance.remote_is_better.assert_called_once_with(REMOTE, str(localfile))
+    assert bool(instance.to_dump) is should_download
 
 
 @pytest.mark.parametrize(
