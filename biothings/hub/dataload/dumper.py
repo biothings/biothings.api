@@ -381,6 +381,10 @@ class BaseDumper:
                 "status": status,
             },
         }
+        previous_download = src_doc.get("download", {})
+        # Keep file validators across status updates within the same data folder.
+        if previous_download.get("data_folder") == data_folder and "files" in previous_download:
+            current_download_info["download"]["files"] = previous_download["files"]
         # Update last success download time.
         if status == "success":
             # If current status is success, we will get the current's started_at
@@ -587,9 +591,13 @@ class BaseDumper:
     def current_release(self):
         return self.src_doc.get("download", {}).get("release")
 
+    def _handle_download_result(self, remote, local, result):
+        """middle layer for potential result processing before post_download"""
+        pass
+
     async def _download_done(self, job, remote, local, max_dump):
         try:
-            await job
+            result = await job
         except Exception as e:
             self.logger.exception("Error downloading '%s': %s", remote, e)
             raise
@@ -597,6 +605,8 @@ class BaseDumper:
             if max_dump:
                 # release even on failure, so remaining downloads aren't stuck
                 max_dump.release()
+
+        self._handle_download_result(remote, local, result)
         self.post_download(remote, local)
 
     async def do_dump(self, job_manager=None):
@@ -866,6 +876,78 @@ class HTTPDumper(BaseDumper):
     VERIFY_CERT: bool = True
     IGNORE_HTTP_CODE: List[int] = []  # list of HTTP code to ignore in case on non-200 response
     RESOLVE_FILENAME: bool = False  # global trigger to get filenames from headers
+    ETAG = "ETag"
+
+    def _handle_download_result(self, remote, local, result):
+        """handling results before post_download step"""
+        self._store_download_metadata(remote, local, result)
+
+    def _is_s3_response(self, response: requests.Response) -> bool:
+        """Recognize S3 endpoints or S3 object headers, including behind a CDN."""
+        headers = response.headers
+        if (
+            headers.get("Server", "").lower() == "amazons3"
+            or "x-amz-server-side-encryption" in headers
+            or "x-amz-expiration" in headers
+            or ("x-amz-request-id" in headers and "x-amz-id-2" in headers)
+        ):
+            return True
+        # Check the final response URL, so redirects to other services don't
+        # inherit trust from the requested URL. CloudFront alone isn't S3.
+        hostname = urlparse.urlsplit(response.url or "").hostname or ""
+        return re.search(r"(?:^|\.)s3(?:[.-][a-z0-9-]+)*\.amazonaws\.com(?:\.cn)?$", hostname) is not None
+
+    def _get_saved_etag(self, remotefile, localfile) -> Optional[str]:
+        """Read the ETag saved for this URL and unchanged local file."""
+        try:
+            local_stat = os.stat(localfile)
+        except (FileNotFoundError, TypeError):
+            return None
+        local_path = os.path.abspath(localfile)
+        for metadata in self.src_doc.get("download", {}).get("files", []):
+            if (
+                metadata["url"] == remotefile
+                and metadata["local"] == local_path
+                and metadata["size"] == local_stat.st_size
+                and metadata["mtime_ns"] == local_stat.st_mtime_ns
+            ):
+                return metadata.get("etag")
+        return None
+
+    def _store_download_metadata(self, remotefile, localfile, result):
+        """Persist completed HTTP downloads' validators in src_dump.download.files."""
+        if not isinstance(result, requests.Response) or result.status_code != 200:
+            return
+        localfile = self._resolve_localfile(result, localfile)
+        local_path = os.path.abspath(localfile)
+        download = self.src_doc.setdefault("download", {})
+        # A replacement at the same local path invalidates its previous URL/tag.
+        files = [metadata for metadata in download.get("files", []) if metadata["local"] != local_path]
+        etag = result.headers.get(self.ETAG)
+        if etag:
+            local_stat = os.stat(localfile)
+            files.append(
+                {
+                    "url": remotefile,
+                    "local": local_path,
+                    "etag": etag,
+                    "size": local_stat.st_size,
+                    "mtime_ns": local_stat.st_mtime_ns,
+                }
+            )
+        self.src_dump.update_one({"_id": self.src_name}, {"$set": {"download.files": files}}, upsert=True)
+        download["files"] = files
+
+    def _resolve_localfile(self, response, localfile):
+        """Use the same Content-Disposition filename in downloads and metadata."""
+        if self.__class__.RESOLVE_FILENAME and response.headers.get("content-disposition"):
+            email_message = Message()
+            email_message["content-type"] = response.headers["content-disposition"]
+            content_disposition_filename = email_message.get_param("filename", failobj=None)
+            if content_disposition_filename is not None:
+                local_directory = Path(localfile).absolute().resolve().parent
+                localfile = str(local_directory.joinpath(content_disposition_filename))
+        return localfile
 
     def prepare_client(self) -> None:
         self.client = requests.Session()
@@ -914,23 +996,7 @@ class HTTPDumper(BaseDumper):
                 )
                 raise DumperException(dumper_download_error)
 
-        # note: this has to explicit, either on a global (class) level or per file to dump
-        if self.__class__.RESOLVE_FILENAME and response.headers.get("content-disposition"):
-
-            # Potential structures for this header
-            # https://developer.mozilla.org/en-US/docs/Web/HTTP/Headers/Content-Disposition
-            # Content-Disposition: inline
-            # Content-Disposition: attachment
-            # Content-Disposition: attachment; filename="file name.jpg"
-            # Content-Disposition: attachment; filename*=UTF-8''file%20name.jpg
-            #
-            # python structure we want: (('attachment', ''), {'filename': 'file.txt'})
-            email_message = Message()
-            email_message["content-type"] = response.headers["content-disposition"]
-            content_disposition_filename = email_message.get_param("filename", failobj=None)
-            if content_disposition_filename is not None:
-                local_directory = Path(localfile).absolute().resolve().parent
-                localfile = str(local_directory.joinpath(content_disposition_filename))  # localfile is an absolute path
+        localfile = self._resolve_localfile(response, localfile)
 
         self.logger.debug("Downloading '%s' as '%s'", remoteurl, localfile)
 
@@ -943,17 +1009,16 @@ class HTTPDumper(BaseDumper):
 
 class LastModifiedHTTPDumper(HTTPDumper, LastModifiedBaseDumper):
     """
-    Given a list of URLs, check Last-Modified header to see
-    whether the file should be downloaded. Sub-class should only have
-    to declare SRC_URLS. Optionally, another field name can be used instead
-    of Last-Modified, but date format must follow RFC 2616. If that header
-    doesn't exist, it will always download the data (bypass)
+    Given a list of URLs, compare saved ETags for recognizable S3 responses,
+    otherwise check Last-Modified to see whether the file should be downloaded.
+    Subclasses only have to declare SRC_URLS. Optionally, another field name
+    can be used instead of Last-Modified, but its date format must follow
+    RFC 2616. Without a usable S3 ETag or Last-Modified header, download the file.
     The release is generated from the last file's Last-Modified in SRC_URLS, and
     formatted according to RELEASE_FORMAT.
     """
 
     LAST_MODIFIED = "Last-Modified"
-    ETAG = "ETag"
     RELEASE_FORMAT = "%Y-%m-%d"
     RESOLVE_FILENAME = True  # resolve by default as this dumper is called
 
@@ -961,7 +1026,27 @@ class LastModifiedHTTPDumper(HTTPDumper, LastModifiedBaseDumper):
     # about the local filename to store data in
 
     def remote_is_better(self, remotefile, localfile) -> bool:
+        try:
+            local_stat = os.stat(localfile)
+        except (FileNotFoundError, TypeError):
+            return True
+        if not stat.S_ISREG(local_stat.st_mode):
+            return True
         res = self.client.head(remotefile, allow_redirects=True)
+        if res.status_code == 405:
+            # The server disallows HEAD for this URL, but may still support GET.
+            return True
+        if res.status_code != 200:
+            # The check couldn't establish the remote file's state. Let dump()
+            # record the failed check without queuing a GET on that basis.
+            raise DumperException(f"Unexpected HEAD response for '{remotefile}' (HTTP {res.status_code})")
+        remote_etag = res.headers.get(self.ETAG)
+        if remote_etag and not remote_etag.startswith("W/") and self._is_s3_response(res):
+            saved_etag = self._get_saved_etag(remotefile, localfile)
+            # No saved strong validator: download once to establish a baseline.
+            if not saved_etag or saved_etag.startswith("W/"):
+                return True
+            return remote_etag != saved_etag
         if self.__class__.LAST_MODIFIED not in res.headers:
             self.logger.warning(
                 "Header '%s' doesn't exist, defaulting to re-downloading the remote data ..."
@@ -980,11 +1065,7 @@ class LastModifiedHTTPDumper(HTTPDumper, LastModifiedBaseDumper):
         # deal with potential leap second as defined in the RFC, good enough solution
         dt = datetime(*dt_tuple[:6], tzinfo=timezone.utc)  # HTTP-date is always in UTC
         remote_lastmodified = dt.timestamp()
-        try:
-            res = os.stat(localfile)
-            local_lastmodified = int(res.st_mtime)
-        except (FileNotFoundError, TypeError):
-            return True  # doesn't even exist, need to dump
+        local_lastmodified = int(local_stat.st_mtime)
         if remote_lastmodified > local_lastmodified:
             self.logger.debug(
                 "Remote file '%s' is newer (remote: %s, local: %s)"
