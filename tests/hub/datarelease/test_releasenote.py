@@ -187,6 +187,45 @@ def test_diff_datasource_info(release_note_source):
     }
 
 
+@pytest.mark.ReleaseNoteSource
+def test_record_loss(release_note_source, tmp_path):
+    """
+    A release note warns about the sources of its new build which lost an unusually large part of their
+    documents, as found when it was merged (see biothings.hub.databuild.record_loss)
+    """
+    new_doc = release_note_source.new_src_build_reader.src_build_doc
+
+    # not checked, or nothing lost: release notes are what they were
+    for nothing in (None, {"threshold": 0.1, "compared_with": "superhot_hg19_20210906_uthzjvjk", "sources": {}}):
+        new_doc["record_loss"] = nothing
+        assert "record_loss" not in release_note_source.to_dict()
+        assert "WARNING" not in ReleaseNoteTxt(release_note_source).save(tmp_path / "release_note.txt")
+
+    new_doc["record_loss"] = {
+        "threshold": 0.1,
+        "compared_with": "superhot_hg19_20210906_uthzjvjk",
+        "sources": {
+            "geno2mp": {"old": 37557266, "new": 30000000, "loss": 0.2012},
+            "clinvar_hg19": {"old": 990233, "new": 1234, "loss": 0.9988},
+        },
+    }
+    assert release_note_source.to_dict()["record_loss"] == new_doc["record_loss"]
+    txt = ReleaseNoteTxt(release_note_source).save(tmp_path / "release_note.txt")
+    number = ReleaseNoteTxt._format_number  # grouped as the locale says
+    assert (
+        "\n"
+        "WARNING: 2 datasources lost 10%% or more of their documents since build 'superhot_hg19_20210906_uthzjvjk':\n"
+        "- clinvar_hg19: %s -> %s (-99.9%%)\n"
+        "- geno2mp: %s -> %s (-20.1%%)\n"
+        "\n" % (number(990233), number(1234), number(37557266), number(30000000))
+    ) in txt
+    assert (tmp_path / "release_note.txt").read_text() == txt
+
+    del new_doc["record_loss"]["sources"]["geno2mp"]
+    txt = ReleaseNoteTxt(release_note_source).save(tmp_path / "release_note.txt")
+    assert "WARNING: 1 datasource lost 10% or more of its documents since build" in txt
+
+
 @pytest.mark.ReleaseNoteTxt
 def test_format_number():
     assert ReleaseNoteTxt._format_number(0) == "0"

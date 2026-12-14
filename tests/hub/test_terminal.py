@@ -15,12 +15,13 @@ from types import SimpleNamespace
 from unittest import mock
 from unittest.mock import MagicMock
 
+import mongomock
 import pytest
 import tornado.testing
 import tornado.web
 from terminal_fakes import FakeShell, make_terminal
 
-from biothings.hub import HubServer, overview
+from biothings.hub import HubServer, overview, terminal as terminal_module
 from biothings.hub.api import EndpointDefinition, generate_api_routes
 from biothings.hub.api.handlers import auth
 from biothings.hub.api.handlers.terminal import TerminalCommandsHandler, TerminalRunHandler
@@ -411,6 +412,147 @@ def test_console_displays_snapshot_alias_warning():
     outputs = terminal.console("restore_snapshot target snapshot_a --include-aliases")
     assert sum("Restoring snapshot aliases" in output for output in outputs) == 1
     assert outputs[-1] == "restored"
+
+
+LOST = {
+    "threshold": 0.1,
+    "compared_with": "disease_20261106_k2v9xw4c",
+    "sources": {"mondo": {"old": 26000, "new": 11000, "loss": 0.5769}},
+}
+# what terminals show for the commands of a build's release, when the build has a record loss
+RECORD_LOSS = (
+    "Record loss in build '%s', review it before releasing: 1 source lost 10%% or more of its documents "
+    "since build 'disease_20261106_k2v9xw4c': mondo: 26,000 -> 11,000 (-57.7%%)"
+)
+
+
+@pytest.fixture
+def releases(monkeypatch):
+    """
+    A terminal with the commands of a build's release, and builds: one lost documents (disease_lost), another
+    too, with an index and a snapshot which aren't named after it (disease_renamed), and one didn't lose any
+    """
+    builds = mongomock.MongoClient()["hubdb"]["src_build"]
+    builds.insert_many(
+        [
+            {"_id": "disease_lost", "record_loss": LOST, "snapshot": {"disease_lost": {}}},
+            {
+                "_id": "disease_renamed",
+                "record_loss": LOST,
+                "index": {"disease_index": {}, "created_at": "2026-11-12"},
+                "snapshot": {"disease_snapshot": {}},
+            },
+            {"_id": "disease_fine", "record_loss": dict(LOST, sources={}), "snapshot": {"disease_fine": {}}},
+            {"_id": "disease_unchecked", "snapshot": {"disease_unchecked": {}}},  # eg. built by an older hub
+        ]
+    )
+    monkeypatch.setattr(terminal_module, "get_src_build", lambda: builds)
+    calls = []
+
+    def index(indexer_env, build_name, index_name=None, **kwargs):
+        calls.append(("index", build_name))
+        return "indexed"
+
+    def snapshot(snapshot_env, index, snapshot=None, *, dry_run: bool = False):
+        calls.append(("snapshot", index))
+        return "snapshot created"
+
+    def follow_build(name, interval=15):
+        calls.append(("follow_build", name))
+        return "nothing to wait for"
+
+    def publish(publisher_env, snapshot_or_build_name, *args, **kwargs):
+        calls.append(("publish", snapshot_or_build_name))
+        return "published"
+
+    def publish_snapshot(publisher_env, snapshot, build_name=None, previous_build=None):
+        calls.append(("publish_snapshot", snapshot, build_name))
+        return "published"
+
+    def publish_diff(publisher_env, build_name, previous_build=None):
+        calls.append(("publish_diff", build_name))
+        return "published"
+
+    terminal, _, _ = make_terminal(
+        index=index,
+        snapshot=snapshot,
+        follow_build=follow_build,
+        publish=publish,
+        publish_snapshot=publish_snapshot,
+        publish_diff=publish_diff,
+    )
+    return SimpleNamespace(terminal=terminal, calls=calls, builds=builds)
+
+
+@pytest.mark.parametrize(
+    "line, build",
+    [
+        ("publish s3 disease_lost", "disease_lost"),
+        ("publish('s3', 'disease_lost')", "disease_lost"),
+        ("publish s3 disease_snapshot", "disease_renamed"),  # given a snapshot of the build
+        ("publish_snapshot s3 disease_lost", "disease_lost"),
+        ("publish_snapshot s3 disease_snapshot", "disease_renamed"),
+        ("publish_snapshot s3 any_snapshot --build-name disease_lost", "disease_lost"),
+        ("publish_diff s3 disease_lost", "disease_lost"),
+        ("publish_diff s3 disease_lost --previous-build disease_fine", "disease_lost"),
+    ],
+)
+def test_publishing_a_build_which_lost_documents_must_be_confirmed(releases, line, build):
+    with pytest.raises(ConfirmationRequired) as error:
+        releases.terminal.run(line)
+    assert len(error.value.reasons) == 1 and error.value.reasons[0].endswith("): " + RECORD_LOSS % build)
+    assert releases.calls == []  # not published
+    response = releases.terminal.run(line, confirmed=True)
+    assert response["result"] == "published" and len(releases.calls) == 1
+    assert response["warnings"] == [RECORD_LOSS % build]  # still shown once confirmed
+
+
+@pytest.mark.parametrize(
+    "line",
+    [
+        "publish s3 disease_fine",
+        "publish s3 disease_unchecked",
+        "publish s3 nope",  # no such build: the command tells
+        "publish_snapshot s3 disease_fine",
+        "publish_snapshot s3 disease_snapshot --build-name disease_fine",  # the build it's given comes first
+        "publish_diff s3 disease_fine --previous-build disease_lost",  # the previous build isn't the one released
+    ],
+)
+def test_publishing_other_builds_is_not_confirmed(releases, line):
+    response = releases.terminal.run(line)
+    assert response["result"] == "published" and "warnings" not in response
+
+
+def test_release_commands_show_what_a_build_lost(releases):
+    terminal = releases.terminal
+    # shown before publishing too, without a confirmation: nothing is released yet
+    for line in ("index local disease_lost", "snapshot s3 disease_lost", "follow_build disease_lost"):
+        response = terminal.run(line)
+        assert response["failed"] is False and response["warnings"] == [RECORD_LOSS % "disease_lost"]
+    assert terminal.run("snapshot s3 disease_index")["warnings"] == [RECORD_LOSS % "disease_renamed"]
+    assert terminal.run("snapshot s3 disease_lost --dry-run")["warnings"] == [RECORD_LOSS % "disease_lost"]
+    # several indices: each build which lost documents
+    response = terminal.run(argv=["snapshot", "s3", '["disease_fine", "disease_lost", "disease_index"]'])
+    assert response["warnings"] == [RECORD_LOSS % "disease_lost" + "\n" + RECORD_LOSS % "disease_renamed"]
+    for line in ("index local disease_fine", "snapshot s3 disease_fine", "follow_build disease_unchecked"):
+        assert "warnings" not in terminal.run(line)
+    assert len(releases.calls) == 9  # all of them ran
+    # a chain: the commands publishing the build are the ones to confirm
+    with pytest.raises(ConfirmationRequired) as error:
+        terminal.run("index local disease_lost && publish s3 disease_lost")
+    assert error.value.reasons == ["publish('s3', 'disease_lost'): " + RECORD_LOSS % "disease_lost"]
+    # the hub console doesn't ask for confirmations, and shows the warning
+    outputs = terminal.console("publish s3 disease_lost")
+    assert outputs == [RECORD_LOSS % "disease_lost", "published"]
+
+
+def test_release_commands_run_when_builds_cannot_be_read(releases, monkeypatch):
+    def unreachable():
+        raise ConnectionError("hub db unreachable")
+
+    monkeypatch.setattr(terminal_module, "get_src_build", unreachable)
+    response = releases.terminal.run("publish s3 disease_lost")
+    assert response["result"] == "published" and "warnings" not in response
 
 
 class Thing:

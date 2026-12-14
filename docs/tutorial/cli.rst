@@ -370,6 +370,23 @@ A merge needs every source of its build configuration uploaded successfully: ``r
 ``upload all`` skips the sources which can't be uploaded yet (eg. their last download
 failed: they keep their last upload, and can still be merged) and the dummy uploaders.
 
+A source can also be uploaded successfully with only part of its data, eg. when its
+provider changed a format and most of its records fail to parse. So once a build is
+merged, its sources are compared with the previous build of the same build configuration
+(the last one merged before it which isn't archived): the ones which lost 10% or more of
+their documents are returned by ``merge`` as a warning, sent as a notification, and stored
+in the build (``record_loss``), where ``run build_summary <build>``, BioThings Studio and
+the build's release note show them. It's a warning to review the build before releasing
+it, shown again by the next commands of its release (``index``, ``snapshot``,
+``follow_build``), whoever runs them. The commands publishing the build (``publish``,
+``publish_snapshot``, ``publish_diff``) ask for a confirmation first, like the commands
+deleting data: ``run`` asks for it from an interactive terminal, and scripts confirm with
+``--yes`` once the build is reviewed (otherwise nothing is published, and ``run`` exits
+with code 2). Releases the hub publishes by itself (``autopublish``) aren't held. Sources
+gaining documents aren't reported. ``RECORD_LOSS_THRESHOLD`` sets another threshold for
+the hub (``0.1`` is 10%, ``None``: no check), and ``record_loss_threshold`` in a build
+configuration for its builds.
+
 If ``biothings-cli hub`` says ``No such command 'hub'``, an older BioThings version comes
 first in your ``PATH`` (eg. a project's virtual environment): ``which -a biothings-cli``
 lists them.

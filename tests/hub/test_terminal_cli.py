@@ -15,6 +15,7 @@ import threading
 import time
 from types import SimpleNamespace
 
+import mongomock
 import pytest
 import tornado.httpserver
 import tornado.ioloop
@@ -26,6 +27,7 @@ from typer.testing import CliRunner
 import biothings
 import biothings.cli
 import biothings.cli.commands.hub as hub_cli
+import biothings.hub.terminal as hub_terminal
 from biothings.cli.commands.admin import build_admin_application
 from biothings.cli.commands.hub import (
     HubAPIError,
@@ -441,6 +443,119 @@ def test_alias_restore_help_explains_conditional_confirmation(restoring_hub):
     assert result.exit_code == 0, result.output
     assert "confirmation with --include-aliases" in result.output
     assert "unless --dry-run" in result.output
+
+
+RECORD_LOSS = (
+    "Record loss in build 'disease_lost', review it before releasing: 1 source lost 10% or more of its "
+    "documents since build 'disease_previous': mondo: 26,000 -> 11,000 (-57.7%)"
+)
+
+
+@pytest.fixture
+def releasing_hub(hub, monkeypatch):
+    """
+    A hub with the commands of a build's release, and two builds: one whose mondo source lost most of its
+    documents since the previous build (disease_lost, see biothings.hub.databuild.record_loss), one fine
+    """
+    lost = {
+        "threshold": 0.1,
+        "compared_with": "disease_previous",
+        "sources": {"mondo": {"old": 26000, "new": 11000, "loss": 0.5769}},
+    }
+    builds = mongomock.MongoClient()["hubdb"]["src_build"]
+    builds.insert_many(
+        [{"_id": "disease_lost", "record_loss": lost}, {"_id": "disease_fine", "record_loss": dict(lost, sources={})}]
+    )
+    monkeypatch.setattr(hub_terminal, "get_src_build", lambda: builds)
+    calls = []
+
+    def index(indexer_env, build_name):
+        """Index a build"""
+        calls.append(("index", build_name))
+        return "indexed %s" % build_name
+
+    def publish(publisher_env, snapshot_or_build_name):
+        """Publish a build"""
+        calls.append(("publish", snapshot_or_build_name))
+
+        async def complete():
+            return "published %s" % snapshot_or_build_name
+
+        return asyncio.create_task(complete())
+
+    hub.shell.add_command("index", CommandDefinition(command=index))
+    hub.shell.add_command("publish", CommandDefinition(command=publish))
+    hub.release_calls = calls
+    return hub
+
+
+@pytest.mark.parametrize("detached", [False, True])
+def test_publishing_a_record_loss_requires_yes_without_a_terminal(releasing_hub, detached):
+    """Scripts and agents get what to review, and nothing is published until they confirm"""
+    options = ["--no-wait"] if detached else []
+    result = cli(releasing_hub, "run", *options, "publish", "s3", "disease_lost")
+    assert result.exit_code == 2, result.output
+    assert result.stdout == ""
+    assert "publish('s3', 'disease_lost'): " + RECORD_LOSS in result.stderr.replace("\n", "")
+    assert "Not run: this command must be confirmed, use --yes" in result.stderr
+    assert releasing_hub.release_calls == []
+
+
+@pytest.mark.parametrize("detached", [False, True])
+@pytest.mark.parametrize("as_json", [False, True])
+def test_publishing_a_record_loss_with_yes_still_warns(releasing_hub, detached, as_json):
+    options = ["--yes", *(["--no-wait"] if detached else []), *(["--json"] if as_json else [])]
+    result = cli(releasing_hub, "run", *options, "publish", "s3", "disease_lost")
+    assert result.exit_code == 0, result.output
+    assert result.stderr.replace("\n", "").count(RECORD_LOSS) == 1
+    assert "Run it?" not in result.output
+    assert releasing_hub.release_calls == [("publish", "disease_lost")]
+    if as_json:
+        response = json.loads(result.stdout)
+        if detached:  # the answer of the hub when the command starts
+            assert response["warnings"] == [RECORD_LOSS]
+    elif not detached:
+        assert result.stdout == "published disease_lost\n"
+
+
+@pytest.mark.parametrize("answer, accepted", [("y\n", True), ("n\n", False), ("\n", False)])
+def test_publishing_a_record_loss_prompts_in_a_terminal(releasing_hub, monkeypatch, answer, accepted):
+    get_client = hub_cli.get_client
+
+    def interactive_client(ctx):
+        monkeypatch.setattr(sys.stdin, "isatty", lambda: True)
+        return get_client(ctx)
+
+    monkeypatch.setattr(hub_cli, "get_client", interactive_client)
+    result = cli(releasing_hub, "run", "publish", "s3", "disease_lost", input=answer)
+    assert result.exit_code == (0 if accepted else 1), result.output
+    assert result.output.count("Run it?") == 1
+    assert result.stderr.replace("\n", "").count(RECORD_LOSS) == 1  # not repeated once confirmed
+    assert releasing_hub.release_calls == ([("publish", "disease_lost")] if accepted else [])
+
+
+def test_other_release_commands_warn_about_a_record_loss_without_confirmation(releasing_hub):
+    result = cli(releasing_hub, "run", "index", "local", "disease_lost")
+    assert (result.exit_code, result.stdout) == (0, "indexed disease_lost\n")
+    assert result.stderr.replace("\n", "").count(RECORD_LOSS) == 1
+    assert "Run it?" not in result.output and "--yes" not in result.output
+    result = cli(releasing_hub, "run", "--json", "index", "local", "disease_lost")
+    assert json.loads(result.stdout)["warnings"] == [RECORD_LOSS]
+    assert releasing_hub.release_calls == [("index", "disease_lost")] * 2
+
+
+def test_releasing_a_build_without_record_loss_does_not_ask_for_confirmation(releasing_hub):
+    for command in ("index", "publish"):
+        result = cli(releasing_hub, "run", command, "s3", "disease_fine")
+        assert result.exit_code == 0, result.output
+        assert "Record loss" not in result.output and "Run it?" not in result.output
+    assert releasing_hub.release_calls == [("index", "disease_fine"), ("publish", "disease_fine")]
+
+
+def test_publish_help_tells_about_the_confirmation(releasing_hub):
+    result = cli(releasing_hub, "help", "publish")
+    assert result.exit_code == 0, result.output
+    assert "ask for a confirmation first: review the build, then confirm (run --yes)" in " ".join(result.output.split())
 
 
 def test_interactive_shell_confirms_alias_restores_once_per_batch(restoring_hub):

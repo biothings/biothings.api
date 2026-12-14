@@ -7,6 +7,7 @@ from datetime import datetime
 
 from dateutil.parser import parse as dtparse
 
+from biothings.hub.databuild.record_loss import ranked_losses, summarize_record_loss
 from biothings.utils.dataload import update_dict_recur
 from biothings.utils.hub_db import get_source_fullname
 from biothings.utils.jsondiff import make as make_json_diff
@@ -71,6 +72,14 @@ class ReleaseNoteSrcBuildReader:
     def build_stats(self) -> dict:
         meta = self.src_build_doc.get("_meta", {})
         return meta.get("stats", {})
+
+    @property
+    def record_loss(self) -> dict:
+        """
+        What the build lost since the build before it, found when it was merged (see
+        biothings.hub.databuild.record_loss)
+        """
+        return self.src_build_doc.get("record_loss") or {}
 
     def _get_datasource_stats(self) -> dict:
         return self.src_build_doc.get("merge_stats", {})
@@ -322,6 +331,11 @@ class ReleaseNoteSource:
             "note": self.addon_note,
             "generated_on": str(datetime.now().astimezone()),
         }
+        # sources of the new build which lost an unusually large part of their documents: since the
+        # build before it, which the old build of this release note doesn't have to be
+        record_loss = self.new_src_build_reader.record_loss
+        if record_loss.get("sources"):
+            result["record_loss"] = record_loss
         return result
 
 
@@ -453,6 +467,18 @@ class ReleaseNoteTxt(object):
         if self.changes["sources"]["deleted"]:
             txt += "Deleted datasource(s): %s\n" % ", ".join(sorted(list(self.changes["sources"]["deleted"])))
         if self.changes["sources"]:
+            txt += "\n"
+
+        record_loss = self.changes.get("record_loss")
+        if record_loss:
+            txt += "WARNING: %s:\n" % summarize_record_loss(record_loss, noun="datasource")
+            for src, counts in ranked_losses(record_loss):
+                txt += "- %s: %s -> %s (-%.1f%%)\n" % (
+                    src,
+                    self._format_number(counts["old"]),
+                    self._format_number(counts["new"]),
+                    counts["loss"] * 100,
+                )
             txt += "\n"
 
         table = prettytable.PrettyTable(["Updated stats.", "previous", "new"])
