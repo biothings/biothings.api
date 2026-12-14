@@ -114,9 +114,27 @@ def test_build_summary(hub_db):
     }
     assert summary["pending"] == ["publish"]
     assert "mapping" not in summary and "diff" not in summary  # empty: left out
+    assert "record_loss" not in summary  # not checked
     assert "s3cr3t" not in str(summary) and "AKIA123" not in str(summary)
     with pytest.raises(ValueError, match="No build named 'nope'"):
         overview.build_summary("nope")
+
+
+def test_build_summary_record_loss(hub_db):
+    """Sources which lost an unusually large part of their documents since the previous build"""
+    lost = {"threshold": 0.1, "compared_with": "disease_20260901_1eekoufo", "sources": {}}
+    hub_db["src_build"].insert_one({"_id": "disease_20261001_ilfkgzsv", "record_loss": lost})
+    assert "record_loss" not in overview.build_summary("disease_20261001_ilfkgzsv")  # checked, nothing lost
+    lost["sources"] = {
+        "mondo": {"old": 26000, "new": 11000, "loss": 0.5769},
+        "hpo": {"old": 1250, "new": 1000, "loss": 0.2},
+    }
+    hub_db["src_build"].update_one({"_id": "disease_20261001_ilfkgzsv"}, {"$set": {"record_loss": lost}})
+    assert overview.build_summary("disease_20261001_ilfkgzsv")["record_loss"] == {
+        "compared_with": "disease_20260901_1eekoufo",
+        "threshold": 0.1,
+        "sources": {"hpo": "1,250 -> 1,000 (-20.0%)", "mondo": "26,000 -> 11,000 (-57.7%)"},
+    }
 
 
 def test_build_config(hub_db):

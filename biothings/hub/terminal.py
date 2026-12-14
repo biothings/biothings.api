@@ -47,6 +47,7 @@ from functools import partial
 from pprint import pformat
 
 from biothings import config
+from biothings.hub.databuild.record_loss import release_warning
 from biothings.utils.hub import (
     AlreadyRunningException,
     CommandError,
@@ -55,6 +56,7 @@ from biothings.utils.hub import (
     CompositeCommand,
     NoSuchCommand,
 )
+from biothings.utils.hub_db import get_src_build
 from biothings.utils.redirect_streams import RedirectStdStreams
 from biothings.utils.serializer import to_json
 
@@ -169,7 +171,8 @@ BUILTIN_HELP = {
     "build": ("Details about a build", ["build mygene_20240101_abcdefgh"]),
     "lsmerge": ("List the builds, optionally for a build configuration only", ["lsmerge", "lsmerge mygene"]),
     "build_summary": (
-        "Summary of a build: configuration, sources, steps, index, snapshot, release, pending actions (secrets hidden)",
+        "Summary of a build: configuration, sources, record loss, steps, index, snapshot, release, pending actions "
+        "(secrets hidden)",
         ["build_summary mygene_20240101_abcdefgh"],
     ),
     "build_config": (
@@ -302,6 +305,13 @@ BUILTIN_HELP = {
     "export_command_documents": ("Write the documentation of the hub commands to a file", []),
 }
 
+# what the commands publishing a build do when it has a record loss (see REVIEW)
+REVIEWED_FIRST = (
+    " When the build lost an unusually large part of the documents of some sources since its previous build "
+    "(record loss, see build_summary), terminals show it and ask for a confirmation first: review the build, "
+    "then confirm (run --yes)."
+)
+
 # More about the commands of a build's release, shown by "help <command>" before their docstring
 BUILTIN_DETAILS = {
     "restore_snapshot": (
@@ -330,7 +340,12 @@ BUILTIN_DETAILS = {
         "Merges the sources of a build configuration into a new build, in the target database, named "
         "<configuration>_<version>_<random>: its version is the date (YYYYMMDD) unless the configuration's "
         "build_version says otherwise. Its sources must have been uploaded successfully: merge <configuration> "
-        "--check tells which ones weren't, and why, without merging. If the configuration "
+        "--check tells which ones weren't, and why, without merging. Once merged, its sources are compared "
+        "with the previous build of the configuration: the ones which lost 10% or more of their documents "
+        "(RECORD_LOSS_THRESHOLD, or the configuration's record_loss_threshold) are returned as a warning, "
+        "stored in the build (record_loss, see build_summary) and written in its release note, to review "
+        "the build before releasing it: index, snapshot and follow_build show the warning again, and the "
+        "publish commands ask for a confirmation. If the configuration "
         "automates the next steps (autobuild, see build_config), they're queued once merged: diff and/or "
         "snapshot (pending, see build_summary). Otherwise: index it, then snapshot it, and/or diff it against "
         "a previous build."
@@ -358,15 +373,17 @@ BUILTIN_DETAILS = {
         "Publishes a full release from a build's snapshot, to an environment of RELEASE_CONFIG (see envs): "
         "uploads the build's release note (created after the snapshot) and the release's metadata (<version>.json, "
         "versions.json and latest.json updated) to the release bucket. The snapshot data stays in its repository."
+        + REVIEWED_FIRST
     ),
     "publish_diff": (
         "Publishes an incremental release from a build's diff against a previous build (see diff), to an "
         "environment of RELEASE_CONFIG (see envs): uploads the diff files to the diff bucket, then the release "
         "note and the release's metadata (<version>.json, versions.json, latest.json) to the release bucket."
+        + REVIEWED_FIRST
     ),
     "publish": (
         "Runs publish_snapshot for a snapshot, or publish_diff for a build with a diff. A build with both a "
-        "snapshot and a diff is ambiguous: use publish_snapshot or publish_diff."
+        "snapshot and a diff is ambiguous: use publish_snapshot or publish_diff." + REVIEWED_FIRST
     ),
     "install": (
         "Installs a BioThings API's data releases in its Elasticsearch index, up to a version (the latest "
@@ -417,6 +434,19 @@ CONFIRM = {
     "upgrade": True,
     "stop": True,
     "cancel": True,
+}
+
+# Commands of a build's release, with the parameters naming the build or one of its indices or snapshots
+# (the first one given): when the build lost an unusually large part of the documents of some of its
+# sources since its previous build (see biothings.hub.databuild.record_loss), terminals show that warning.
+# True: they also ask for a confirmation before running the command, the ones publishing the build.
+REVIEW = {
+    "index": (("build_name",), False),
+    "snapshot": (("index",), False),
+    "follow_build": (("name",), False),
+    "publish": (("snapshot_or_build_name",), True),
+    "publish_snapshot": (("build_name", "snapshot"), True),
+    "publish_diff": (("build_name",), True),
 }
 
 
@@ -815,6 +845,37 @@ class HubTerminal:
 
     def confirmation_details(self, invocation):
         """Return whether confirmation is required and any warning to display for these arguments."""
+        required, warning = self.rule_details(invocation)
+        if warning is None:
+            review, warning = self.review_details(invocation)
+            required = required or review
+        return required, warning
+
+    def review_details(self, invocation):
+        """
+        For the commands of a build's release (see REVIEW): what to review before releasing the build they're
+        given, if anything, and whether the command must be confirmed because of it.
+        """
+        parameters, confirm = REVIEW.get(invocation.name) or ((), False)
+        signature = get_signature(invocation.command) if parameters else None
+        if signature is None:
+            return False, None
+        warnings = []
+        try:
+            arguments = signature.bind(*invocation.args, **invocation.kwargs).arguments
+            # the first one given, eg. publish_snapshot's build rather than its snapshot
+            given = next((arguments[name] for name in parameters if arguments.get(name) is not None), None)
+            # (eg. a list of indices to snapshot)
+            for name in given if isinstance(given, (list, tuple)) else [given]:
+                warning = release_warning(get_src_build(), name) if isinstance(name, str) else None
+                if warning and warning not in warnings:
+                    warnings.append(warning)
+        except Exception as e:  # it never prevents a command from running
+            logger.debug("Can't tell what to review before '%s': %s", invocation.display, e)
+        return (confirm, "\n".join(warnings)) if warnings else (False, None)
+
+    def rule_details(self, invocation):
+        """Confirmation and warning of a command according to its rule (see CONFIRM), for these arguments"""
         rule = self.confirmation(invocation.name, invocation.command)
         if rule is None or rule is True:
             return bool(rule), None

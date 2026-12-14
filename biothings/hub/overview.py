@@ -7,6 +7,7 @@ release notes...) and without secrets (see biothings.utils.redact)
 import asyncio
 
 from biothings import config
+from biothings.hub.databuild.record_loss import format_loss
 from biothings.utils.hub_db import get_src_build, get_src_build_config, get_src_dump
 from biothings.utils.redact import redact_secrets
 
@@ -47,6 +48,22 @@ def records(value):
     return {key: record for key, record in value.items() if isinstance(record, dict)} if isinstance(value, dict) else {}
 
 
+def record_loss_summary(record_loss):
+    """
+    The sources of a build which lost an unusually large part of their documents since its previous
+    build, if any (see biothings.hub.databuild.record_loss)
+    """
+    record_loss = record_loss if isinstance(record_loss, dict) else {}
+    sources = records(record_loss.get("sources"))
+    if not sources:
+        return None
+    return {
+        "compared_with": record_loss.get("compared_with"),
+        "threshold": record_loss.get("threshold"),
+        "sources": {source: format_loss(counts) for source, counts in sorted(sources.items())},
+    }
+
+
 def build_summary(name):
     """Summary of a build: configuration, sources, documents, steps, index, snapshot, release, pending actions"""
     doc = get_src_build().find_one({"_id": name})
@@ -62,6 +79,8 @@ def build_summary(name):
         version=meta.get("build_version"),
         documents=(meta.get("stats") or {}).get("total", doc.get("count")),
         sources={source: info.get("version") for source, info in records(meta.get("src")).items()},
+        # to review before releasing the build
+        record_loss=record_loss_summary(doc.get("record_loss")),
         steps=[
             compact(
                 step=job.get("step"),
