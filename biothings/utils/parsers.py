@@ -90,6 +90,7 @@ def docker_source_info_parser(url):
     image_tag = query.get("tag")
     dump_command = query.get("dump_command")
     keep_container = query.get("keep_container")
+    reuse_remote_file = query.get("reuse_remote_file")
     container_name = query.get("container_name")
     get_version_cmd = query.get("get_version_cmd")
     named_volumes = query.get("named_volumes")
@@ -100,6 +101,8 @@ def docker_source_info_parser(url):
         named_volumes = json.loads(named_volumes)
     if keep_container:
         keep_container = keep_container.lower() in {"true", "yes", "1", "y"}
+    if reuse_remote_file:
+        reuse_remote_file = reuse_remote_file.lower() in {"true", "yes", "1", "y"}
     if dump_command:
         dump_command = dump_command.strip('"')
     if get_version_cmd:
@@ -114,6 +117,7 @@ def docker_source_info_parser(url):
         "connection_name": parsed.netloc,
         "container_name": container_name,
         "keep_container": keep_container,
+        "reuse_remote_file": reuse_remote_file,
         "get_version_cmd": get_version_cmd,
         "volumes": volumes,
         "named_volumes": named_volumes,
@@ -121,4 +125,7 @@ def docker_source_info_parser(url):
     if keep_container is None:
         # remove keep_container if not set, so that later we can check its value from image/container metadata
         source_config.pop("keep_container")
+    if reuse_remote_file is None:
+        # same for reuse_remote_file
+        source_config.pop("reuse_remote_file")
     return source_config

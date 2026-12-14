@@ -1961,6 +1961,16 @@ class DockerContainerDumper(BaseDumper):
         - keep_container: (Optional) accepted values: true/false, default: false.
             - If keep_container=true, the remote container will be persisted.
             - If keep_container=false, the remote container will be removed in the end of dump step.
+        - reuse_remote_file: (Optional) accepted values: true/false, default: false.
+            - If reuse_remote_file=true, the dumper looks at the remote file before running the dump_command.
+                When that file exists, is not empty, and is newer than the copy the Hub last downloaded
+                (or the Hub has no copy), the dump_command is not run and the file is downloaded as it is.
+                It's meant for a dump_command taking a long time in a container which is kept: a file it finished
+                while the Hub was down or restarting gets downloaded, instead of being generated again.
+            - Prerequisite: the dump_command MUST write the remote file atomically, that is write it to another path,
+                then rename it to `path` once it's complete. Otherwise the dumper could download a partial file.
+            - To generate the file again while one is waiting to be downloaded, either run the dump twice
+                (the first run downloads the waiting file), or delete the remote file in the container first.
         - get_version_cmd: (Optional) The custom command for checking release version of local and remote file. Note that:
             - This command must run-able in both local Hub (for checking local file) and remote container (for checking remote file).
             - "{}" MUST exists in the command, it will be replace by the data file path when dumper runs,
@@ -2000,6 +2010,7 @@ class DockerContainerDumper(BaseDumper):
     DUMP_COMMAND = None
     GET_VERSION_CMD = None
     KEEP_CONTAINER = False
+    REUSE_REMOTE_FILE = False
     DATA_PATH = None
     VOLUMES = None
     NAMED_VOLUMES = None
@@ -2100,6 +2111,13 @@ class DockerContainerDumper(BaseDumper):
             else self.image_metadata.get("keep_container", "").lower() in {"true", "yes", "1", "y"}
         )
 
+    def set_reuse_remote_file(self):
+        self.REUSE_REMOTE_FILE = (
+            self.source_config["reuse_remote_file"]
+            if "reuse_remote_file" in self.source_config
+            else self.image_metadata.get("reuse_remote_file", "").lower() in {"true", "yes", "1", "y"}
+        )
+
     def set_get_version_cmd(self):
         self.GET_VERSION_CMD = self.source_config.get("get_version_cmd") or self.image_metadata.get("get_version_cmd")
 
@@ -2154,6 +2172,7 @@ class DockerContainerDumper(BaseDumper):
         # Fill dumper parameters if they aren't provided in the data plugin manifest.
         self.set_dump_command()
         self.set_keep_container()
+        self.set_reuse_remote_file()
         self.set_get_version_cmd()
         self.set_data_path()
         self.set_volumes()
@@ -2290,6 +2309,64 @@ class DockerContainerDumper(BaseDumper):
             return True
         return False
 
+    def get_remote_file_stat(self, remote_file):
+        """
+        Return the last modified time and the size of the remote file within the container, as a
+        (lastmodified, size) tuple, or None if the container isn't running or doesn't have the file.
+        """
+        if not self.container or self.container.status != "running":
+            return None
+        exit_code, output = self.container.exec_run(["stat", "-c", "%Y %s", remote_file])
+        if exit_code != 0:
+            # most likely the file doesn't exist (yet), which isn't an error there
+            return None
+        try:
+            lastmodified, size = (int(value) for value in output.decode().split())
+        except ValueError:
+            self.logger.warning('Could not read the output of "stat" on the remote file: %s', output)
+            return None
+        return lastmodified, size
+
+    def remote_file_is_waiting(self):
+        """
+        Tell whether the remote file is already in the container, waiting to be downloaded, in which
+        case the dump_command doesn't need to run. Only when the reuse_remote_file parameter is set,
+        called in create_todump_list method.
+
+        The remote file is waiting when it's not empty (download() refuses an empty file) and newer than
+        the copy the Hub last downloaded: download() keeps the last modified time of the remote file,
+        so a newer one was generated since then. Without a local copy, any remote file is waiting.
+        """
+        if not self.REUSE_REMOTE_FILE:
+            return False
+        remote_file = self.get_remote_file()
+        remote_stat = self.get_remote_file_stat(remote_file)
+        if not remote_stat:
+            return False
+        remote_lastmodified, remote_size = remote_stat
+        if not remote_size:
+            return False
+        try:
+            local_file = os.path.join(self.current_data_folder, os.path.basename(remote_file))
+            local_lastmodified = int(os.stat(local_file).st_mtime)
+        except (FileNotFoundError, TypeError):
+            # no local copy of the file, or not even a data folder yet
+            local_lastmodified = None
+        local_date = "none"
+        if local_lastmodified is not None:
+            if remote_lastmodified <= local_lastmodified:
+                return False
+            local_date = datetime.fromtimestamp(local_lastmodified, timezone.utc).isoformat()
+        remote_date = datetime.fromtimestamp(remote_lastmodified, timezone.utc).isoformat()
+        self.logger.info(
+            'The remote file "%s" is waiting to be downloaded (last modified: %s, local copy: %s), '
+            "the dump_command was not run",
+            remote_file,
+            remote_date,
+            local_date,
+        )
+        return True
+
     def __getstate__(self):
         """
         Also blank the container and volume handles, which hold a live docker client
@@ -2340,19 +2417,22 @@ class DockerContainerDumper(BaseDumper):
         Create the list of files to dump, called in dump method.
         This method will execute dump_command to generate the remote file in docker container,
         so we define this method as async to make it non-blocking.
+        With the reuse_remote_file parameter, dump_command is not executed if the remote file
+        is already there, waiting to be downloaded (whether force is set or not).
         """
         if self.need_prepare():
             self.prepare_client()
         self.prepare_remote_container()
-        # set up job to generate remote file
-        if job_manager:
-            pinfo = self.get_pinfo()
-            pinfo["step"] = "check"
-            job = await job_manager.defer_to_process(pinfo, partial(self.generate_remote_file))
-            await job
-        else:
-            # otherwise, just run it in the running loop's default executor
-            await asyncio.get_running_loop().run_in_executor(None, self.generate_remote_file)
+        if not self.remote_file_is_waiting():
+            # set up job to generate remote file
+            if job_manager:
+                pinfo = self.get_pinfo()
+                pinfo["step"] = "check"
+                job = await job_manager.defer_to_process(pinfo, partial(self.generate_remote_file))
+                await job
+            else:
+                # otherwise, just run it in the running loop's default executor
+                await asyncio.get_running_loop().run_in_executor(None, self.generate_remote_file)
         if self.need_prepare():
             self.prepare_client()
 
