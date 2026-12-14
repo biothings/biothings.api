@@ -1228,6 +1228,10 @@ but we will not be using all of the parameters for this tutorial:
 * keep_container: (Optional) accepted values: true/false, default: false.
    * If keep_container=true, the remote container will be persisted.
    * If keep_container=false, the remote container will be removed in the end of dump step.
+* reuse_remote_file: (Optional) accepted values: true/false, default: false.
+   * If reuse_remote_file=true and the remote file is already in the container, not empty and newer than the copy
+     the Hub last downloaded, the dump_command is not run and that file is downloaded.
+     The dump_command MUST then write the remote file atomically (write to another path, rename when complete).
 * get_version_cmd: (Optional) The custom command for checking release version of local and remote file.
 
 
