@@ -32,7 +32,17 @@ class OptionError(ValueError):
         self.info.update(kwargs)
 
     def simplify(self):
-        self.info = {k: v for k, v in self.info.items() if v}
+        # Preserve numeric zero for validation bounds and measurements.
+        self.info = {
+            k: v
+            for k, v in self.info.items()
+            if v
+            or (
+                k in ("min", "max", "num", "size")
+                and isinstance(v, (int, float))
+                and not isinstance(v, bool)
+            )
+        }
 
     def __str__(self):
         return f"OptionError({pformat(self.info)})"
@@ -508,13 +518,13 @@ class Validator:
                 alias=self._defdict.get("alias"),
             )
 
-        if self.max:
+        if self.max is not None and self.max is not False:
             if isinstance(obj, (list, tuple, set)):
                 self._check_list_max(obj)
             elif isinstance(obj, (int, float, complex)):
                 self._check_num_max(obj)
 
-        if self.min:
+        if self.min is not None and self.min is not False:
             if isinstance(obj, (list, tuple, set)):
                 self._check_list_min(obj)
             elif isinstance(obj, (int, float, complex)):
@@ -541,7 +551,16 @@ class Validator:
         if isinstance(num, bool):
             return
 
-        if num > self.max:
+        try:
+            exceeds_max = num > self.max
+        except TypeError:
+            # Omit num because complex values are not JSON-serializable.
+            raise OptionError(
+                "Complex numbers cannot be compared with max.",
+                keyword=self.keyword,
+                max=self.max,
+            ) from None
+        if exceeds_max:
             raise OptionError(keyword=self.keyword, max=self.max, num=num)
 
     def _check_list_min(self, container):
@@ -552,7 +571,16 @@ class Validator:
         if isinstance(num, bool):
             return
 
-        if num < self.min:
+        try:
+            below_min = num < self.min
+        except TypeError:
+            # Omit num because complex values are not JSON-serializable.
+            raise OptionError(
+                "Complex numbers cannot be compared with min.",
+                keyword=self.keyword,
+                min=self.min,
+            ) from None
+        if below_min:
             raise OptionError(keyword=self.keyword, min=self.min, num=num)
 
     def _check_date_format(self, value):
