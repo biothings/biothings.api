@@ -3,9 +3,11 @@ Tests for the various dumper classes
 """
 
 import asyncio
+import io
 import logging
 import pathlib
 import tempfile
+from unittest.mock import Mock
 
 import pytest
 import requests
@@ -96,6 +98,27 @@ def test_http_dumper_download(remoteurl: str, resolve_filepath: bool):
             local_file = pathlib.Path(pathlib.Path(temp_local_file.name))
             assert local_file.exists()
             assert local_file.stat().st_size > 0
+
+
+@pytest.mark.parametrize("legacy_timestamp,expected_mtime", [("1507316321", 1507316322), (None, 1577836801)])
+def test_anonymous_download_preserves_legacy_timestamp_or_uses_last_modified(
+    tmp_path, legacy_timestamp, expected_mtime
+):
+    dumper = BiothingsDumper()
+    dumper.client = Mock(spec=requests.Session)
+    dumper.logger = logging.getLogger(__name__)
+    response = requests.Response()
+    response.status_code = 200
+    response.raw = io.BytesIO(b"{}")
+    response.headers["Last-Modified"] = "Wed, 01 Jan 2020 00:00:00 GMT"
+    if legacy_timestamp is not None:
+        response.headers["x-amz-meta-lastmodified"] = legacy_timestamp
+    dumper.client.get.return_value = response
+    localfile = tmp_path / "release.json"
+
+    assert dumper.anonymous_download("https://example.org/release.json", localfile) is response
+    assert localfile.read_bytes() == b"{}"
+    assert localfile.stat().st_mtime == expected_mtime
 
 
 @pytest.mark.asyncio
