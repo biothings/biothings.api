@@ -7,6 +7,7 @@ import os
 import os.path
 import pprint
 import re
+import shutil
 import stat
 import subprocess
 import time
@@ -17,6 +18,7 @@ from email.message import Message
 from ftplib import FTP
 from functools import partial
 from pathlib import Path
+from tempfile import NamedTemporaryFile
 from typing import Any, Callable, Dict, Generator, Iterable, List, Optional, Tuple, Union
 from urllib import parse as urlparse
 
@@ -87,6 +89,8 @@ class BaseDumper:
         self.log_folder = log_folder or btconfig.LOG_FOLDER
         self.archive = archive or self.ARCHIVE
         self.to_dump = []
+        self.to_copy = []
+        self._reuse_current_files = False
         self.to_delete: List[Union[str, bytes, os.PathLike]] = (
             []
         )  # populate with list of relative path of files to delete
@@ -459,16 +463,23 @@ class BaseDumper:
                 # connection for nothing (the client used for checks isn't shared with downloads,
                 # which prepare their own client, in the process they run in)
                 self.release_client()
-                if self.to_dump:
+                if self.to_dump or self.to_copy or self._reuse_current_files:
                     if check_only:
                         self.logger.info(
-                            "New release available, '%s', %s file(s) to download" % (self.release, len(self.to_dump)),
+                            "New release available, '%s', %d file(s) to download and %d to copy",
+                            self.release,
+                            len(self.to_dump),
+                            len(self.to_copy),
                             extra={"notify": True},
                         )
                         return self.release
                     # mark the download starts
                     self.register_status("downloading", transient=True)
-                    await self.do_dump(job_manager=job_manager)
+                    if self.to_copy:
+                        await self.do_copy(job_manager)
+                    if self.to_dump:
+                        await self.do_dump(job_manager=job_manager)
+                    self._reuse_current_files = False
                 else:
                     # if nothing to dump, don't do post process
                     self.logger.debug("Nothing to dump", extra={"notify": True})
@@ -594,6 +605,31 @@ class BaseDumper:
     def _handle_download_result(self, remote, local, result):
         """middle layer for potential result processing before post_download"""
         pass
+
+    def _copy_file(self, source, local):
+        """Copy a verified file and publish the destination only after the copy succeeds."""
+        self.prepare_local_folders(local)
+        with NamedTemporaryFile(dir=os.path.dirname(local), delete=False) as temp:
+            temp_path = Path(temp.name)
+        try:
+            shutil.copy2(source, temp_path)
+            os.replace(temp_path, local)
+        finally:
+            temp_path.unlink(missing_ok=True)
+
+    def _handle_copy_result(self, todo):
+        """Record a completed copy before per-file post-processing."""
+
+    async def do_copy(self, job_manager):
+        self.logger.info("Copying %d verified file(s) into the new release", len(self.to_copy))
+        for todo in self.to_copy:
+            pinfo = self.get_pinfo()
+            pinfo.update(step="copy", description=todo["local"])
+            job = await job_manager.defer_to_thread(pinfo, partial(self._copy_file, todo["source"], todo["local"]))
+            await job
+            self._handle_copy_result(todo)
+            self.post_download(todo["remote"], todo["local"])
+        self.to_copy.clear()
 
     async def _download_done(self, job, remote, local, max_dump):
         try:
@@ -781,6 +817,9 @@ class LastModifiedBaseDumper(BaseDumper):
         assert isinstance(self.__class__.SRC_URLS, List), "SRC_URLS should be a list"
         assert self.__class__.SRC_URLS, "SRC_URLS list is empty"
         self.set_release()  # so we can generate new_data_folder
+        self.to_copy.clear()
+        self._reuse_current_files = False
+        is_newer_release = self.release != self.current_release
         for src_url in self.__class__.SRC_URLS:
             filename = os.path.basename(src_url)
             new_localfile = os.path.join(self.new_data_folder, filename)
@@ -790,13 +829,22 @@ class LastModifiedBaseDumper(BaseDumper):
                 # current data folder doesn't even exist
                 current_localfile = new_localfile
 
-            is_newer_release = self.release != self.current_release
-            remote_better, _ = self._check_remote_file(src_url, current_localfile)
+            remote_better, matched_etag = self._check_remote_file(src_url, current_localfile)
 
-            # Populate every file in a changed release until file reuse is supported.
-            should_download = force or current_localfile is None or is_newer_release or remote_better
+            should_download = force or remote_better or (is_newer_release and matched_etag is None)
             if should_download:
                 self.to_dump.append({"remote": src_url, "local": new_localfile})
+            elif is_newer_release and current_localfile != new_localfile:
+                self.to_copy.append(
+                    {
+                        "remote": src_url,
+                        "source": current_localfile,
+                        "local": new_localfile,
+                        "etag": matched_etag,
+                    }
+                )
+            elif is_newer_release:
+                self._reuse_current_files = True
 
 
 class LastModifiedFTPDumper(LastModifiedBaseDumper):
@@ -917,11 +965,16 @@ class HTTPDumper(BaseDumper):
         if not isinstance(result, requests.Response) or result.status_code != 200:
             return
         localfile = self._resolve_localfile(result, localfile)
+        self._store_file_etag(remotefile, localfile, result.headers.get(self.ETAG))
+
+    def _handle_copy_result(self, todo):
+        self._store_file_etag(todo["remote"], todo["local"], todo["etag"])
+
+    def _store_file_etag(self, remotefile, localfile, etag):
         local_path = os.path.abspath(localfile)
         download = self.src_doc.setdefault("download", {})
         # A replacement at the same local path invalidates its previous URL/tag.
         files = [metadata for metadata in download.get("files", []) if metadata["local"] != local_path]
-        etag = result.headers.get(self.ETAG)
         if etag:
             local_stat = os.stat(localfile)
             files.append(

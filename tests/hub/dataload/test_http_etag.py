@@ -293,10 +293,16 @@ def test_http_planner_accepts_boolean_override(http_dumper, monkeypatch, release
 
 
 @pytest.mark.parametrize(
-    "release,force,should_download",
-    [("v1", False, False), ("v1", True, True), ("v2", False, True), ("v0", False, True)],
+    "release,force,should_download,should_copy",
+    [
+        ("v1", False, False, False),
+        ("v1", True, True, False),
+        ("v2", False, False, True),
+        ("v0", False, False, True),
+        ("v2", True, True, False),
+    ],
 )
-def test_release_and_force_still_override_matching_etags(http_dumper, monkeypatch, release, force, should_download):
+def test_plan_for_matching_etag(http_dumper, monkeypatch, release, force, should_download, should_copy):
     instance, localfile = http_dumper
     instance._store_download_metadata(REMOTE, localfile, http_response())
     instance.client.head.return_value = http_response()
@@ -304,6 +310,104 @@ def test_release_and_force_still_override_matching_etags(http_dumper, monkeypatc
     instance.set_release = Mock()
     instance.release = release
     instance.create_todump_list(force=force)
-    assert instance.to_dump == (
-        [{"remote": REMOTE, "local": os.path.join(instance.new_data_folder, "data.gz")}] if should_download else []
-    )
+    destination = os.path.join(instance.new_data_folder, "data.gz")
+    assert instance.to_dump == ([{"remote": REMOTE, "local": destination}] if should_download else [])
+    copied_files = [(todo["source"], todo["local"], todo["etag"]) for todo in instance.to_copy]
+    assert copied_files == ([(str(localfile), destination, ETAG)] if should_copy else [])
+
+
+class ThreadJobManager:
+    async def defer_to_thread(self, pinfo, func):
+        return asyncio.create_task(asyncio.to_thread(func))
+
+    defer_to_process = defer_to_thread
+
+
+@pytest.mark.parametrize(
+    "archive,has_changed_file,check_only",
+    [(True, False, False), (True, True, False), (False, False, False), (True, False, True)],
+    ids=["copy-only", "mixed", "reuse-in-place", "check-only"],
+)
+@pytest.mark.asyncio
+async def test_dump_reuses_verified_files(http_dumper, monkeypatch, archive, has_changed_file, check_only):
+    instance, localfile = http_dumper
+    if not archive:
+        instance.archive = False
+        latest = localfile.parent.rename(localfile.parent.with_name("latest"))
+        localfile = latest / localfile.name
+        instance.src_doc["download"]["data_folder"] = str(latest)
+        instance.src_dump.save(instance.src_doc)
+    instance._store_download_metadata(REMOTE, localfile, http_response())
+    urls = [REMOTE]
+    changed_url = "https://example.s3.amazonaws.com/changed.gz"
+    changed_etag = '"new-version"'
+    if has_changed_file:
+        urls.append(changed_url)
+        changed_localfile = localfile.with_name("changed.gz")
+        changed_localfile.write_bytes(b"old version")
+        instance._store_download_metadata(changed_url, changed_localfile, http_response(url=changed_url))
+    monkeypatch.setattr(LastModifiedHTTPDumper, "SRC_URLS", urls)
+
+    def response_for(url, **kwargs):
+        return http_response(url=url, etag=ETAG if url == REMOTE else changed_etag)
+
+    instance.client.head.side_effect = response_for
+    instance.client.get.side_effect = response_for
+    instance.release_client = Mock()
+    instance.release = "v2"
+    instance.set_release = Mock()
+    queue_upload = Mock()
+    monkeypatch.setattr(dumper_module, "set_pending_to_upload", queue_upload)
+    destination = localfile.parent.parent / ("v2" if archive else "latest") / localfile.name
+
+    def verify_post_dump(**kwargs):
+        assert destination.read_bytes() == localfile.read_bytes()
+        assert instance._get_saved_etag(REMOTE, destination) == ETAG
+        if has_changed_file:
+            downloaded = destination.with_name("changed.gz")
+            assert downloaded.read_bytes() == b"downloaded data"
+            assert instance._get_saved_etag(changed_url, downloaded) == changed_etag
+
+    instance.post_dump = Mock(side_effect=verify_post_dump)
+    result = await instance.dump(job_manager=ThreadJobManager(), check_only=check_only)
+    saved = instance.src_dump.find_one({"_id": "example"})["download"]
+    if check_only:
+        assert result == "v2"
+        assert saved["release"] == "v1"
+        assert not destination.exists()
+        instance.client.get.assert_not_called()
+        instance.post_dump.assert_not_called()
+        queue_upload.assert_not_called()
+        return
+
+    assert saved["release"] == "v2"
+    assert saved["status"] == "success"
+    assert saved["data_folder"] == str(destination.parent)
+    assert instance.to_copy == []
+    if archive:
+        assert not os.path.samefile(localfile, destination)
+    if has_changed_file:
+        instance.client.get.assert_called_once_with(changed_url, stream=True, headers={})
+        assert changed_localfile.read_bytes() == b"old version"
+    else:
+        instance.client.get.assert_not_called()
+    instance.post_dump.assert_called_once()
+    queue_upload.assert_called_once_with("example")
+
+
+def test_failed_copy_leaves_existing_destination_intact(http_dumper, monkeypatch):
+    instance, localfile = http_dumper
+    destination = localfile.parent.parent / "v2" / localfile.name
+    destination.parent.mkdir()
+    destination.write_bytes(b"existing file")
+
+    def interrupted_copy(source, temporary_path):
+        temporary_path.write_bytes(b"partial copy")
+        raise OSError("copy interrupted")
+
+    monkeypatch.setattr(dumper_module.shutil, "copy2", interrupted_copy)
+    with pytest.raises(OSError, match="copy interrupted"):
+        instance._copy_file(localfile, destination)
+
+    assert destination.read_bytes() == b"existing file"
+    assert list(destination.parent.iterdir()) == [destination]
