@@ -1,0 +1,813 @@
+"""
+Tests for KubernetesJobDumper against fake Kubernetes API clients, so no cluster is needed.
+
+The fakes encode our reading of the Kubernetes API. They check the dumper's logic, not
+the API's behavior, which only a real cluster can confirm.
+"""
+
+import json
+import logging
+import os
+import re
+import time
+from datetime import datetime, timedelta, timezone
+from pathlib import Path
+from types import SimpleNamespace
+
+import pytest
+
+pytest.importorskip("kubernetes")
+
+from kubernetes import client as k8s_client  # noqa: E402
+from kubernetes.client.rest import ApiException  # noqa: E402
+from urllib3.exceptions import ProtocolError  # noqa: E402
+
+from biothings.hub.dataload import dumper as dumper_module  # noqa: E402
+from biothings.hub.dataload.dumper import (  # noqa: E402
+    DumperException,
+    KubernetesJobDumper,
+    KubernetesJobException,
+)
+from biothings.utils.parsers import kubernetes_source_info_parser  # noqa: E402
+
+
+def condition(kind, status="True", reason=None, message=None):
+    return SimpleNamespace(type=kind, status=status, reason=reason, message=message)
+
+
+def make_job(*conditions, name="ark-hub-1", failed=None):
+    """A V1Job look-alike. `failed` mirrors status.failed, a pod count the dumper must not trust."""
+    status = SimpleNamespace(conditions=list(conditions) or None, failed=failed, succeeded=None)
+    return SimpleNamespace(metadata=SimpleNamespace(name=name), status=status)
+
+
+def waiting_status(reason, message="details"):
+    """container_statuses of a pod whose container is waiting for `reason`."""
+    state = SimpleNamespace(waiting=SimpleNamespace(reason=reason, message=message))
+    return [SimpleNamespace(name="ark", state=state)]
+
+
+def make_pod(name, age=0, phase="Running", conditions=None, waiting=None):
+    created = datetime(2026, 1, 1, tzinfo=timezone.utc) + timedelta(seconds=age)
+    return SimpleNamespace(
+        metadata=SimpleNamespace(name=name, creation_timestamp=created),
+        status=SimpleNamespace(phase=phase, conditions=conditions, container_statuses=waiting),
+    )
+
+
+class FakeBatchApi:
+    def __init__(self, polls=(None,)):
+        self.jobs = []  # answer of list_namespaced_job
+        self.polls = list(polls)  # successive answers of read_namespaced_job_status, the last one repeats
+        self.created = []
+        self.deleted = []
+        self.create_error = None
+        self.delete_error = None
+        self.calls = 0  # read_namespaced_job_status calls
+
+    def list_namespaced_job(self, namespace, label_selector=None):
+        return SimpleNamespace(items=self.jobs)
+
+    def read_namespaced_job_status(self, name, namespace):
+        self.calls += 1
+        poll = self.polls.pop(0) if len(self.polls) > 1 else self.polls[0]
+        if isinstance(poll, Exception):
+            raise poll
+        return poll
+
+    def create_namespaced_job(self, namespace, body):
+        if self.create_error:
+            raise self.create_error
+        self.created.append(body)
+
+    def delete_namespaced_job(self, name, namespace, propagation_policy=None):
+        if self.delete_error:
+            raise self.delete_error
+        self.deleted.append(name)
+
+
+class FakeCoreApi:
+    def __init__(self, pods=(), logs=None, template=None):
+        self.pods = list(pods)
+        self.logs = logs or {}
+        self.template = template
+        self.template_error = None
+        self.log_error = None
+        self.tail_lines = None  # as asked by the last read_namespaced_pod_log
+
+    def list_namespaced_pod(self, namespace, label_selector=None):
+        return SimpleNamespace(items=self.pods)
+
+    def read_namespaced_pod_log(self, name, namespace, tail_lines=None):
+        self.tail_lines = tail_lines
+        if self.log_error:
+            raise self.log_error
+        return self.logs.get(name, "")
+
+    def read_namespaced_pod_template(self, name, namespace):
+        if self.template_error:
+            raise self.template_error
+        return self.template
+
+
+class FakeDumper(KubernetesJobDumper):
+    SRC_NAME = "ark"
+    SRC_URLS = ["k8s://in-cluster?namespace=nde&podtemplate=ark-template&path=/data/ark_crawled/data.ndjson"]
+    POLL_INTERVAL = 0
+    OUTPUT_VISIBILITY_TIMEOUT = 0  # no waiting here, the NFS retry has its own test
+    # BaseDumper resolves these through the hub database
+    current_data_folder = None
+    new_data_folder = None
+
+
+@pytest.fixture
+def build(tmp_path):
+    def _build(batch=None, core=None):
+        dumper = FakeDumper(log_folder=str(tmp_path))
+        dumper._state.update(
+            logger=logging.getLogger(__name__),
+            client=batch or FakeBatchApi([make_job()]),
+            core_client=core or FakeCoreApi(),
+        )
+        dumper.prepare_dumper_params()
+        dumper.job_name = "ark-hub-1"
+        return dumper
+
+    return _build
+
+
+@pytest.mark.parametrize(
+    "job,expected",
+    [
+        (make_job(), "running"),
+        (make_job(failed=1), "running"),  # a pod failed, the Job is retrying
+        (make_job(condition("Complete")), "succeeded"),
+        (make_job(condition("Failed", reason="BackoffLimitExceeded")), "failed"),
+        (make_job(condition("Complete", status="False")), "running"),
+        (make_job(condition("SuccessCriteriaMet")), "running"),  # intermediate conditions are not verdicts
+    ],
+)
+def test_job_state(job, expected):
+    assert KubernetesJobDumper._job_state(job) == expected
+
+
+def test_find_active_job_skips_finished_jobs_but_not_retrying_ones(build):
+    batch = FakeBatchApi()
+    batch.jobs = [make_job(condition("Complete"), name="done"), make_job(failed=1, name="retrying")]
+    assert build(batch=batch)._find_active_job() == "retrying"
+
+
+def test_find_active_job_returns_none_when_every_job_finished(build):
+    batch = FakeBatchApi()
+    batch.jobs = [make_job(condition("Complete"), name="a"), make_job(condition("Failed"), name="b")]
+    assert build(batch=batch)._find_active_job() is None
+
+
+def test_wait_returns_once_the_job_completes(build):
+    batch = FakeBatchApi([make_job(), make_job(condition("Complete"))])
+    build(batch=batch).wait_for_job_completion()
+
+
+def test_wait_does_not_fail_on_a_failed_pod_while_the_job_retries(build):
+    """status.failed=1 shows up before the retry pod starts. Only the Job's own verdict counts."""
+    batch = FakeBatchApi([make_job(failed=1), make_job(failed=1), make_job(condition("Complete"))])
+    build(batch=batch).wait_for_job_completion()
+
+
+def test_wait_raises_with_the_reason_and_the_pod_log_tail(build):
+    failed = make_job(condition("Failed", reason="BackoffLimitExceeded", message="reached the backoff limit"))
+    core = FakeCoreApi(pods=[make_pod("p1")], logs={"p1": "401 invalid token"})
+    with pytest.raises(KubernetesJobException) as error:
+        build(batch=FakeBatchApi([failed]), core=core).wait_for_job_completion()
+    assert "BackoffLimitExceeded" in str(error.value)
+    assert "401 invalid token" in str(error.value)
+
+
+def test_log_tail_comes_from_the_newest_pod(build):
+    core = FakeCoreApi(pods=[make_pod("second", age=60), make_pod("first", age=0)], logs={"first": "1", "second": "2"})
+    assert build(core=core)._tail_pod_logs() == "2"
+
+
+RELEASE_1 = "2026-12-04T10:00:00Z"
+RELEASE_2 = "2026-12-05T10:00:00Z"
+
+
+def write_release(directory, release):
+    directory.mkdir(parents=True, exist_ok=True)
+    (directory / "release.txt").write_text(release)
+
+
+def write_output(directory, release, content='{"id": 1}\n'):
+    """Write crawler output the way the crawlers do: to a temp file, then rename over the old one."""
+    directory.mkdir(parents=True, exist_ok=True)
+    for name, text in (("data.ndjson", content), ("release.txt", release)):
+        temp = directory / f".{name}.tmp"
+        temp.write_text(text)
+        temp.replace(directory / name)
+
+
+def make_crawl_dumper(build, tmp_path, produce=None, previous=None, dumped=None):
+    """
+    Build a dumper whose Job is replaced by `produce(output_dir)`.
+    previous: release already on the shared volume. dumped: release already in the hub's archive.
+    """
+    output_dir = tmp_path / "crawled"
+    if previous:
+        write_output(output_dir, previous)
+    dumper = build(core=FakeCoreApi(pods=[make_pod("p1")], logs={"p1": "crawler log"}))
+    dumper.DATA_PATH = str(output_dir / "data.ndjson")
+    dumper.new_data_folder = str(tmp_path / "new")
+    if dumped:
+        write_release(tmp_path / "dumped", dumped)
+        dumper.current_data_folder = str(tmp_path / "dumped")
+    dumper.trigger_job = lambda: None
+    dumper.wait_for_job_completion = lambda: produce and produce(output_dir)
+    return dumper
+
+
+def test_stat_output(tmp_path):
+    assert KubernetesJobDumper._stat_output(str(tmp_path / "missing")) is None
+    path = tmp_path / "file"
+    path.write_text("abc")
+    inode, _, size = KubernetesJobDumper._stat_output(str(path))
+    assert (inode, size) == (path.stat().st_ino, 3)
+
+
+def test_new_output_is_queued_for_download(build, tmp_path):
+    dumper = make_crawl_dumper(build, tmp_path, produce=lambda d: write_output(d, RELEASE_1))
+    dumper.create_todump_list()
+    assert dumper.release == RELEASE_1
+    assert [Path(item["local"]).name for item in dumper.to_dump] == ["release.txt", "data.ndjson"]
+
+
+def test_output_replaced_by_rename_is_new_output(build, tmp_path):
+    dumper = make_crawl_dumper(build, tmp_path, previous=RELEASE_1, produce=lambda d: write_output(d, RELEASE_2))
+    dumper.create_todump_list()
+    assert dumper.release == RELEASE_2
+
+
+def test_output_rewritten_in_place_is_new_output(build, tmp_path):
+    def rewrite(directory):
+        for name, text in (("data.ndjson", "{}\n"), ("release.txt", RELEASE_2)):
+            path = directory / name
+            path.write_text(text)
+            stat = path.stat()
+            os.utime(path, ns=(stat.st_atime_ns, stat.st_mtime_ns + 10**9))  # same inode, newer mtime
+
+    dumper = make_crawl_dumper(build, tmp_path, previous=RELEASE_1, produce=rewrite)
+    dumper.create_todump_list()
+    assert dumper.release == RELEASE_2
+
+
+def test_job_that_wrote_nothing_fails_on_a_clean_volume(build, tmp_path):
+    dumper = make_crawl_dumper(build, tmp_path)
+    with pytest.raises(DumperException, match="does not exist") as error:
+        dumper.create_todump_list()
+    assert "crawler log" in str(error.value)
+
+
+def test_job_that_left_the_previous_output_fails(build, tmp_path):
+    dumper = make_crawl_dumper(build, tmp_path, previous=RELEASE_1)
+    with pytest.raises(DumperException, match="was not updated") as error:
+        dumper.create_todump_list()
+    assert "crawler log" in str(error.value)
+
+
+def test_job_that_wrote_an_empty_file_fails(build, tmp_path):
+    dumper = make_crawl_dumper(build, tmp_path, produce=lambda d: write_output(d, RELEASE_1, content=""))
+    with pytest.raises(DumperException, match="is empty"):
+        dumper.create_todump_list()
+
+
+def write_data_only(directory):
+    directory.mkdir(parents=True, exist_ok=True)
+    (directory / "data.ndjson").write_text("{}\n")
+
+
+def test_output_that_becomes_visible_late_is_accepted(build, monkeypatch):
+    """An NFS client can serve stale attributes for up to a minute, so the check retries."""
+    dumper = build()
+    dumper.OUTPUT_VISIBILITY_TIMEOUT = 60
+    answers = iter([None, (1, 2, 0), (1, 2, 3)])
+    monkeypatch.setattr(dumper, "_stat_output", lambda path: next(answers))
+    dumper._wait_for_new_output("/data/data.ndjson", None)
+
+
+def test_unchanged_release_queues_nothing(build, tmp_path):
+    dumper = make_crawl_dumper(build, tmp_path, dumped=RELEASE_1, produce=lambda d: write_output(d, RELEASE_1))
+    dumper.create_todump_list()
+    assert dumper.to_dump == []
+
+
+def test_force_queues_an_unchanged_release(build, tmp_path):
+    dumper = make_crawl_dumper(build, tmp_path, dumped=RELEASE_1, produce=lambda d: write_output(d, RELEASE_1))
+    dumper.create_todump_list(force=True)
+    assert len(dumper.to_dump) == 2
+
+
+def test_release_older_than_the_dumped_one_fails(build, tmp_path):
+    dumper = make_crawl_dumper(build, tmp_path, dumped=RELEASE_2, produce=lambda d: write_output(d, RELEASE_1))
+    with pytest.raises(DumperException, match=f"{RELEASE_1} is older than the dumped release {RELEASE_2}"):
+        dumper.create_todump_list()
+
+
+def make_pod_template(restart_policy="Never"):
+    container = k8s_client.V1Container(name="ark", image="ark:1")
+    spec = k8s_client.V1PodSpec(containers=[container], restart_policy=restart_policy)
+    return k8s_client.V1PodTemplate(template=k8s_client.V1PodTemplateSpec(spec=spec))
+
+
+def api_error(status, message):
+    error = ApiException(status=status, reason="reason")
+    error.body = json.dumps({"message": message})
+    return error
+
+
+def test_job_spec_expires_finished_jobs(build):
+    assert build()._job_spec(make_pod_template().template).ttl_seconds_after_finished == 72 * 3600
+
+
+def test_job_spec_has_no_ttl_when_the_job_is_kept(build):
+    dumper = build()
+    dumper.KEEP_JOB = True
+    assert dumper._job_spec(make_pod_template().template).ttl_seconds_after_finished is None
+
+
+def test_trigger_job_clones_the_pod_template(build):
+    batch = FakeBatchApi()
+    dumper = build(batch=batch, core=FakeCoreApi(template=make_pod_template()))
+    dumper.trigger_job()
+    job = batch.created[0]
+    assert dumper.job_name.startswith("ark-template-hub-")
+    assert job.metadata.labels == {KubernetesJobDumper.JOB_LABEL_KEY: "ark"}
+    assert job.spec.ttl_seconds_after_finished == 72 * 3600
+    assert job.spec.template.spec.containers[0].image == "ark:1"
+
+
+@pytest.mark.parametrize(
+    "stored,expected",
+    [("Always", "Never"), (None, "Never"), ("Never", "Never"), ("OnFailure", "OnFailure")],
+)
+def test_trigger_job_makes_the_restart_policy_valid_for_a_job(build, stored, expected):
+    """PodTemplates are stored with restartPolicy defaulted to Always, which a Job rejects."""
+    batch = FakeBatchApi()
+    build(batch=batch, core=FakeCoreApi(template=make_pod_template(stored))).trigger_job()
+    assert batch.created[0].spec.template.spec.restart_policy == expected
+
+
+def test_trigger_job_from_an_image(build):
+    batch = FakeBatchApi()
+    dumper = build(batch=batch)
+    dumper.POD_TEMPLATE_NAME, dumper.JOB_IMAGE, dumper.JOB_COMMAND = None, "ark:1", ["python", "run.py"]
+    dumper.trigger_job()
+    spec = batch.created[0].spec
+    assert spec.template.spec.restart_policy == "Never"
+    assert spec.template.spec.containers[0].command == ["python", "run.py"]
+    assert spec.ttl_seconds_after_finished == 72 * 3600
+
+
+def test_trigger_job_reuses_the_running_job(build):
+    batch = FakeBatchApi()
+    batch.jobs = [make_job(name="ark-hub-0")]
+    dumper = build(batch=batch)
+    dumper.trigger_job()
+    assert dumper.job_name == "ark-hub-0"
+    assert batch.created == []
+
+
+def test_missing_pod_template_is_reported_with_the_api_message(build):
+    core = FakeCoreApi()
+    core.template_error = api_error(404, 'podtemplates "ark-template" not found')
+    with pytest.raises(KubernetesJobException, match='PodTemplate "ark-template".*not found'):
+        build(core=core).trigger_job()
+
+
+def test_rejected_job_is_reported_with_the_api_message(build):
+    batch = FakeBatchApi()
+    batch.create_error = api_error(422, "spec.template.spec.restartPolicy: Unsupported value: Always")
+    with pytest.raises(KubernetesJobException, match="Unsupported value: Always"):
+        build(batch=batch, core=FakeCoreApi(template=make_pod_template())).trigger_job()
+
+
+def test_api_message_falls_back_to_the_reason_when_the_body_is_not_json():
+    error = ApiException(status=502, reason="Bad Gateway")
+    error.body = "<html>"
+    assert KubernetesJobDumper._api_message(error) == "Bad Gateway"
+
+
+class FakeClock:
+    """Stands in for the dumper module's `time`. sleep() only moves the clock, so waits cost nothing."""
+
+    def __init__(self):
+        self.now = 0.0
+        self.on_sleep = None
+
+    def monotonic(self):
+        return self.now
+
+    def time(self):
+        return 1_700_000_000 + self.now
+
+    def sleep(self, seconds):
+        self.now += seconds
+        if self.on_sleep:
+            self.on_sleep()
+
+    def __getattr__(self, name):
+        return getattr(time, name)  # strftime and the rest behave as in the real module
+
+
+@pytest.fixture
+def clock(monkeypatch):
+    fake = FakeClock()
+    monkeypatch.setattr(dumper_module, "time", fake)
+    return fake
+
+
+def test_a_pod_that_never_starts_fails_the_dump_and_deletes_the_job(build, clock):
+    batch = FakeBatchApi([make_job()])
+    unschedulable = condition("PodScheduled", status="False", reason="Unschedulable", message="0/3 nodes are available")
+    core = FakeCoreApi(pods=[make_pod("p1", phase="Pending", conditions=[unschedulable])])
+    dumper = build(batch=batch, core=core)
+    dumper.POLL_INTERVAL = 60
+    with pytest.raises(KubernetesJobException, match="did not start within 900s") as error:
+        dumper.wait_for_job_completion()
+    assert "Unschedulable: 0/3 nodes are available" in str(error.value)
+    assert clock.now >= 900
+    assert batch.deleted == ["ark-hub-1"]
+
+
+def test_a_job_without_any_pod_fails_the_dump_after_the_start_timeout(build, clock):
+    dumper = build()
+    dumper.POLL_INTERVAL = 300
+    with pytest.raises(KubernetesJobException, match="no pod was created"):
+        dumper.wait_for_job_completion()
+
+
+def test_a_kept_job_is_not_deleted_when_its_pod_never_starts(build, clock):
+    batch = FakeBatchApi([make_job()])
+    dumper = build(batch=batch, core=FakeCoreApi(pods=[make_pod("p1", phase="Pending")]))
+    dumper.POLL_INTERVAL, dumper.KEEP_JOB = 300, True
+    with pytest.raises(KubernetesJobException):
+        dumper.wait_for_job_completion()
+    assert batch.deleted == []
+
+
+def test_a_crawl_can_run_for_hours_when_no_wait_timeout_is_set(build, clock):
+    polls = [make_job()] * 10 + [make_job(condition("Complete"))]
+    dumper = build(batch=FakeBatchApi(polls), core=FakeCoreApi(pods=[make_pod("p1")]))
+    dumper.POLL_INTERVAL = 3600
+    dumper.wait_for_job_completion()
+    assert clock.now == 10 * 3600
+
+
+def test_wait_timeout_counts_from_the_pod_start(build, clock):
+    pod = make_pod("p1", phase="Pending")
+    clock.on_sleep = lambda: setattr(pod.status, "phase", "Running") if clock.now >= 600 else None
+    dumper = build(batch=FakeBatchApi([make_job()]), core=FakeCoreApi(pods=[pod]))
+    dumper.POLL_INTERVAL, dumper.WAIT_TIMEOUT = 300, 1200
+    with pytest.raises(KubernetesJobException, match="still running after 1200s"):
+        dumper.wait_for_job_completion()
+    assert clock.now >= 600 + 1200
+
+
+def test_a_job_does_not_retry(build):
+    assert build()._job_spec(make_pod_template().template).backoff_limit == 0
+
+
+def test_timeouts_come_from_the_source_url(build, monkeypatch):
+    url = "k8s://in-cluster?namespace=nde&podtemplate=t&path=/d&start_timeout=120&wait_timeout=7200"
+    monkeypatch.setattr(FakeDumper, "SRC_URLS", [url])
+    dumper = build()
+    assert (dumper.START_TIMEOUT, dumper.WAIT_TIMEOUT) == (120, 7200)
+
+
+def test_timeouts_default_when_the_source_url_omits_them(build):
+    dumper = build()
+    assert (dumper.START_TIMEOUT, dumper.WAIT_TIMEOUT) == (900, None)
+
+
+def test_parser_reads_the_optional_params():
+    url = "k8s://in-cluster?namespace=n&podtemplate=t&path=/d&start_timeout=60&wait_timeout=600&keep_job=true"
+    config = kubernetes_source_info_parser(url)
+    assert (config["start_timeout"], config["wait_timeout"], config["keep_job"]) == (60, 600, True)
+
+
+def test_parser_leaves_out_the_unset_optional_params():
+    config = kubernetes_source_info_parser("k8s://in-cluster?namespace=n&podtemplate=t&path=/d")
+    assert not {"keep_job", "wait_timeout", "start_timeout"} & config.keys()
+
+
+def test_without_a_release_file_the_release_is_the_current_utc_time(build, tmp_path):
+    dumper = make_crawl_dumper(build, tmp_path, produce=write_data_only)
+    dumper.create_todump_list()
+    age = datetime.now(timezone.utc) - dumper._release_time(dumper.release)
+    assert dumper.release.endswith("Z") and timedelta(0) <= age < timedelta(minutes=1)
+    assert [Path(item["local"]).name for item in dumper.to_dump] == ["data.ndjson"]
+
+
+def test_a_timestamp_release_is_newer_than_the_dumped_release(build, tmp_path):
+    dumper = make_crawl_dumper(build, tmp_path, dumped=RELEASE_1, produce=write_data_only)
+    dumper.create_todump_list()
+    assert len(dumper.to_dump) == 1
+
+
+def test_the_release_file_is_stripped(build, tmp_path):
+    dumper = make_crawl_dumper(build, tmp_path, produce=lambda d: write_output(d, RELEASE_1 + "\n"))
+    dumper.create_todump_list()
+    assert dumper.release == RELEASE_1
+
+
+@pytest.mark.parametrize("content", ["", "not a date", "2026-13-45"])
+def test_a_malformed_release_file_fails_naming_the_value(build, tmp_path, content):
+    dumper = make_crawl_dumper(build, tmp_path, produce=lambda d: write_output(d, content))
+    with pytest.raises(DumperException, match="ISO 8601") as error:
+        dumper.create_todump_list()
+    assert f'"{content}"' in str(error.value)
+
+
+def test_a_malformed_dumped_release_fails(build, tmp_path):
+    dumper = make_crawl_dumper(build, tmp_path, dumped="garbage", produce=lambda d: write_output(d, RELEASE_1))
+    with pytest.raises(DumperException, match="garbage"):
+        dumper.create_todump_list()
+
+
+def test_a_subclass_can_supply_the_release(build, tmp_path):
+    dumper = make_crawl_dumper(build, tmp_path, produce=write_data_only)
+    dumper.get_release = lambda: "2030-01-01T00:00:00Z"
+    dumper.create_todump_list()
+    assert dumper.release == "2030-01-01T00:00:00Z"
+
+
+@pytest.mark.parametrize("reason", ["InvalidImageName", "CreateContainerConfigError"])
+def test_a_permanent_container_error_fails_at_once_and_deletes_the_job(build, clock, reason):
+    batch = FakeBatchApi([make_job()])
+    pod = make_pod("p1", phase="Pending", waiting=waiting_status(reason, "bad image"))
+    dumper = build(batch=batch, core=FakeCoreApi(pods=[pod]))
+    dumper.POLL_INTERVAL = 60
+    with pytest.raises(KubernetesJobException, match="cannot start") as error:
+        dumper.wait_for_job_completion()
+    assert f"{reason}: bad image" in str(error.value)
+    assert clock.now == 0
+    assert batch.deleted == ["ark-hub-1"]
+
+
+def test_an_image_pull_error_fails_once_it_outlasts_the_grace_period(build, clock):
+    pod = make_pod("p1", phase="Pending", waiting=waiting_status("ImagePullBackOff"))
+    batch = FakeBatchApi([make_job()])
+    dumper = build(batch=batch, core=FakeCoreApi(pods=[pod]))
+    dumper.POLL_INTERVAL = 60
+    with pytest.raises(KubernetesJobException, match="cannot start"):
+        dumper.wait_for_job_completion()
+    assert clock.now == dumper.PULL_ERROR_GRACE
+    assert batch.deleted == ["ark-hub-1"]
+
+
+def test_an_image_pull_error_that_clears_does_not_fail_the_dump(build, clock):
+    pod = make_pod("p1", phase="Pending", waiting=waiting_status("ErrImagePull"))
+
+    def recover():
+        if clock.now >= 120:
+            pod.status.phase, pod.status.container_statuses = "Running", None
+
+    clock.on_sleep = recover
+    polls = [make_job()] * 4 + [make_job(condition("Complete"))]
+    dumper = build(batch=FakeBatchApi(polls), core=FakeCoreApi(pods=[pod]))
+    dumper.POLL_INTERVAL = 60
+    dumper.wait_for_job_completion()
+
+
+def test_the_pull_error_grace_period_restarts_when_the_error_clears_for_a_while(build, clock):
+    pod = make_pod("p1", phase="Pending", waiting=waiting_status("ImagePullBackOff"))
+
+    def alternate():
+        reason = "ContainerCreating" if 240 <= clock.now < 300 else "ImagePullBackOff"
+        pod.status.container_statuses = waiting_status(reason)
+
+    clock.on_sleep = alternate
+    dumper = build(batch=FakeBatchApi([make_job()]), core=FakeCoreApi(pods=[pod]))
+    dumper.POLL_INTERVAL = 60
+    with pytest.raises(KubernetesJobException, match="cannot start"):
+        dumper.wait_for_job_completion()
+    assert clock.now == 300 + dumper.PULL_ERROR_GRACE
+
+
+@pytest.fixture
+def kube_config(monkeypatch):
+    """Replace the kubeconfig loaders. Each sets a host named after its context on the Configuration it gets."""
+
+    def load_kube_config(config_file=None, context=None, client_configuration=None):
+        client_configuration.host = f"https://{context}"
+
+    def load_incluster_config(client_configuration=None):
+        client_configuration.host = "https://in-cluster"
+
+    monkeypatch.setattr(dumper_module.k8s_config, "load_kube_config", load_kube_config)
+    monkeypatch.setattr(dumper_module.k8s_config, "load_incluster_config", load_incluster_config)
+    connections = {"one": {"context": "one"}, "two": {"context": "two"}, "here": {"in_cluster": True}}
+    config = SimpleNamespace(KUBERNETES_HOST=None, KUBERNETES_CONFIG=connections, DATA_ARCHIVE_ROOT="/archive")
+    monkeypatch.setattr(dumper_module, "btconfig", config)
+    return config
+
+
+def unprepared_dumper(tmp_path, connection):
+    class Dumper(FakeDumper):
+        SRC_URLS = [f"k8s://{connection}?namespace=nde&podtemplate=t&path=/d"]
+
+    dumper = Dumper(log_folder=str(tmp_path))
+    dumper._state["logger"] = logging.getLogger(__name__)
+    return dumper
+
+
+def test_both_apis_share_one_client_built_on_a_private_configuration(kube_config, tmp_path):
+    dumper = unprepared_dumper(tmp_path, "one")
+    api_client = dumper.client.api_client
+    assert dumper.core_client.api_client is api_client
+    assert api_client.configuration.host == "https://one"
+    assert k8s_client.Configuration.get_default_copy().host != "https://one"
+
+
+def test_dumpers_on_different_connections_each_reach_their_own_cluster(kube_config, tmp_path):
+    one, two = unprepared_dumper(tmp_path, "one"), unprepared_dumper(tmp_path, "two")
+    one.prepare_client()
+    two.prepare_client()
+    # the core client of the first used to be built after the second had loaded its connection
+    assert one.core_client.api_client.configuration.host == "https://one"
+    assert two.core_client.api_client.configuration.host == "https://two"
+
+
+def test_the_in_cluster_connection_is_loaded_the_same_way(kube_config, tmp_path):
+    dumper = unprepared_dumper(tmp_path, "here")
+    assert dumper.client.api_client.configuration.host == "https://in-cluster"
+
+
+def test_kubernetes_host_overrides_the_connection_in_the_url(kube_config, tmp_path):
+    kube_config.KUBERNETES_HOST = "two"
+    dumper = unprepared_dumper(tmp_path, "one")
+    assert dumper.client.api_client.configuration.host == "https://two"
+
+
+def test_an_unknown_connection_is_reported(kube_config, tmp_path):
+    with pytest.raises(KubernetesJobException, match='"nowhere"'):
+        unprepared_dumper(tmp_path, "nowhere").prepare_client()
+
+
+def test_asking_for_the_core_client_first_prepares_both(kube_config, tmp_path):
+    dumper = unprepared_dumper(tmp_path, "one")
+    assert dumper.core_client is not None
+    assert dumper._state["client"] is not None
+
+
+def test_releasing_the_clients_closes_the_connection_pool(build):
+    dumper = build()
+    closed = []
+    dumper._state["api_client"] = SimpleNamespace(close=lambda: closed.append(True))
+    dumper.release_client()
+    assert closed == [True]
+    assert [dumper._state[key] for key in ("client", "core_client", "api_client")] == [None, None, None]
+
+
+def test_a_transient_api_error_does_not_abandon_the_crawl(build):
+    batch = FakeBatchApi(
+        [api_error(503, "unavailable"), ProtocolError("connection reset"), make_job(condition("Complete"))]
+    )
+    build(batch=batch).wait_for_job_completion()
+    assert batch.calls == 3
+
+
+def test_a_persistent_api_error_fails_the_dump_after_the_last_attempt(build):
+    batch = FakeBatchApi([api_error(503, "unavailable")])
+    with pytest.raises(KubernetesJobException, match="Kubernetes API call failed: unavailable"):
+        build(batch=batch).wait_for_job_completion()
+    assert batch.calls == KubernetesJobDumper.API_ATTEMPTS
+
+
+@pytest.mark.parametrize("status,message", [(403, "forbidden"), (404, "jobs not found")])
+def test_an_api_error_that_cannot_clear_is_not_retried(build, status, message):
+    batch = FakeBatchApi([api_error(status, message), make_job(condition("Complete"))])
+    with pytest.raises(KubernetesJobException, match=message):
+        build(batch=batch).wait_for_job_completion()
+    assert batch.calls == 1
+
+
+def test_the_end_of_the_pod_output_is_logged_when_the_job_succeeds(build, caplog):
+    caplog.set_level(logging.INFO)
+    core = FakeCoreApi(pods=[make_pod("p1")], logs={"p1": "crawled 35 records"})
+    build(batch=FakeBatchApi([make_job(condition("Complete"))]), core=core).wait_for_job_completion()
+    assert "crawled 35 records" in caplog.text
+
+
+def test_deleting_the_job_tolerates_a_missing_job(build):
+    batch = FakeBatchApi()
+    batch.delete_error = api_error(404, "not found")
+    build(batch=batch)._delete_job()
+
+
+def test_a_failed_delete_is_logged_and_does_not_raise(build, caplog):
+    batch = FakeBatchApi()
+    batch.delete_error = api_error(403, "jobs is forbidden")
+    build(batch=batch)._delete_job()
+    assert "jobs is forbidden" in caplog.text
+
+
+def test_a_kept_job_is_not_deleted(build):
+    batch = FakeBatchApi()
+    dumper = build(batch=batch)
+    dumper.KEEP_JOB = True
+    dumper._delete_job()
+    assert batch.deleted == []
+
+
+@pytest.mark.parametrize(
+    "name,expected",
+    [("NCBI_GEO", "ncbi-geo"), ("a__b..c", "a-b-c"), ("-edge-", "edge"), ("___", "job"), ("a" * 80, "a" * 63)],
+)
+def test_dns_label(name, expected):
+    assert KubernetesJobDumper._dns_label(name) == expected
+
+
+def test_a_long_pod_template_name_still_gives_a_valid_job_name(build):
+    batch = FakeBatchApi()
+    dumper = build(batch=batch, core=FakeCoreApi(template=make_pod_template()))
+    dumper.POD_TEMPLATE_NAME = "crawler-" + "x" * 90
+    dumper.trigger_job()
+    assert len(dumper.job_name) <= 63
+    assert re.fullmatch(r"[a-z0-9]([-a-z0-9]*[a-z0-9])?", dumper.job_name)
+    assert re.search(r"-hub-\d+$", dumper.job_name)
+
+
+def test_a_source_name_with_underscores_gives_valid_names_in_image_mode(build):
+    batch = FakeBatchApi()
+    dumper = build(batch=batch)
+    dumper.src_name = "NCBI_GEO"
+    dumper.POD_TEMPLATE_NAME, dumper.JOB_IMAGE = None, "geo:1"
+    dumper.trigger_job()
+    assert dumper.job_name.startswith("ncbi-geo-hub-")
+    assert batch.created[0].spec.template.spec.containers[0].name == "ncbi-geo"
+
+
+@pytest.mark.parametrize("error", [api_error(500, "internal error"), ProtocolError("connection reset")])
+def test_a_failed_log_fetch_does_not_hide_why_the_job_failed(build, error):
+    core = FakeCoreApi(pods=[make_pod("p1")])
+    core.log_error = error
+    failed = make_job(condition("Failed", reason="BackoffLimitExceeded", message="gave up"))
+    with pytest.raises(KubernetesJobException, match="gave up") as raised:
+        build(batch=FakeBatchApi([failed]), core=core).wait_for_job_completion()
+    assert "could not fetch pod logs" in str(raised.value)
+
+
+def test_a_connection_error_on_delete_is_logged_and_does_not_raise(build, caplog):
+    batch = FakeBatchApi()
+    batch.delete_error = ProtocolError("connection reset")
+    build(batch=batch)._delete_job()
+    assert "connection reset" in caplog.text
+
+
+def test_a_connection_error_on_delete_does_not_hide_why_the_pod_did_not_start(build, clock):
+    batch = FakeBatchApi([make_job()])
+    batch.delete_error = ProtocolError("connection reset")
+    pod = make_pod("p1", phase="Pending", waiting=waiting_status("InvalidImageName"))
+    with pytest.raises(KubernetesJobException, match="cannot start"):
+        build(batch=batch, core=FakeCoreApi(pods=[pod])).wait_for_job_completion()
+
+
+def test_the_log_tail_length_comes_from_the_class_setting(build):
+    core = FakeCoreApi(pods=[make_pod("p1")])
+    dumper = build(core=core)
+    dumper.LOG_TAIL_LINES = 7
+    dumper._tail_pod_logs()
+    assert core.tail_lines == 7
+    dumper._tail_pod_logs(tail_lines=3)
+    assert core.tail_lines == 3
+
+
+@pytest.fixture
+def base_post_dump(monkeypatch):
+    """BaseDumper.post_dump needs the hub database. Replace it, and let a test make it fail."""
+    outcome = {"error": None}
+
+    def post_dump(self, *args, **kwargs):
+        if outcome["error"]:
+            raise outcome["error"]
+
+    monkeypatch.setattr(dumper_module.BaseDumper, "post_dump", post_dump)
+    return outcome
+
+
+def test_post_dump_deletes_the_job_then_releases_the_clients(build, base_post_dump):
+    batch = FakeBatchApi()
+    dumper = build(batch=batch)
+    closed = []
+    dumper._state["api_client"] = SimpleNamespace(close=lambda: closed.append(True))
+    dumper.post_dump()
+    assert batch.deleted == ["ark-hub-1"]
+    assert closed == [True]
+    assert dumper._state["client"] is None
+
+
+def test_post_dump_releases_the_clients_even_when_it_fails(build, base_post_dump):
+    base_post_dump["error"] = RuntimeError("sanity check failed")
+    dumper = build()
+    with pytest.raises(RuntimeError, match="sanity check failed"):
+        dumper.post_dump()
+    assert dumper._state["client"] is None
