@@ -114,64 +114,66 @@ def check_new_version(folder, max_commits=10):
         logging.warning("Not a valid git repository for folder '%s', skipped for checking new version.", folder)
         return
 
-    try:
-        # Get URL from actual remote branch name that is being tracked.
-        # more details: see comments in get_version
-        remote_name = repo.active_branch.tracking_branch().remote_name
-        url = repo.remote(remote_name).url
-        repo_url = re.sub(r"\.git$", "", url)
-    except Exception as err:
-        logging.debug("Can't determine repository URL: %s", err)
-        repo_url = None
-    new_info = {}
-    try:
-        # we can't directly get the list of new commits without fetching them locally first
-        # but we'd like to avoid fetching all the time just to check.
-        # what we can do is a ls-remote and check the HEAD hash, if different, then fetch
-        # (no pull) and inspect differences.
+    # Release persistent git cat-file processes even when there are no updates.
+    with repo:
         try:
-            head = repo.head.ref
-        except TypeError as err:
-            # cannot get the head reference, e.g. when HEAD is detached at certain commit point
-            # For example, TypeError: HEAD is a detached symbolic reference as it points to '19ad50463d0cdd3329618789040c4b9012ccca24'
-            logging.warning("%s, skipped for checking new version.", err)
-            return
+            # Get URL from actual remote branch name that is being tracked.
+            # more details: see comments in get_version
+            remote_name = repo.active_branch.tracking_branch().remote_name
+            url = repo.remote(remote_name).url
+            repo_url = re.sub(r"\.git$", "", url)
+        except Exception as err:
+            logging.debug("Can't determine repository URL: %s", err)
+            repo_url = None
+        new_info = {}
+        try:
+            # we can't directly get the list of new commits without fetching them locally first
+            # but we'd like to avoid fetching all the time just to check.
+            # what we can do is a ls-remote and check the HEAD hash, if different, then fetch
+            # (no pull) and inspect differences.
+            try:
+                head = repo.head.ref
+            except TypeError as err:
+                # cannot get the head reference, e.g. when HEAD is detached at certain commit point
+                # For example, TypeError: HEAD is a detached symbolic reference as it points to '19ad50463d0cdd3329618789040c4b9012ccca24'
+                logging.warning("%s, skipped for checking new version.", err)
+                return
 
-        tracking = head.tracking_branch()
-        # inspect remote HEAD for that branch
-        output = repo.git.ls_remote("--heads", tracking.remote_name, tracking.remote_head)
-        remote_head_hexsha = output.split("\t")[0]
-        if remote_head_hexsha == head.commit.hexsha:
-            # hashes the same, we're up-to-date with the remote
-            return
-        else:
-            logging.info("HEAD on remote is different, new commit(s) available for '%s'", folder)
-            logging.info("HEAD(remote): %s, HEAD(local): %s", remote_head_hexsha, head.commit.hexsha)
-            # need to fetch new code locally
-            # usually one remotes, but just in case...
-            for remote in repo.remotes:
-                remote.fetch()
-        # now identify new commits
-        new_commits = [commit for commit in tracking.commit.iter_items(repo, f"{head.path}..{tracking.path}")]
-        if new_commits:
-            new_info = {
-                "latest": new_commits[0].hexsha[:6],
-                "commits": [
-                    {
-                        "hash": c.hexsha[:6],
-                        "url": repo_url and os.path.join(repo_url, "commit", c.hexsha) or None,
-                        "date": c.committed_datetime.isoformat(),
-                        "message": c.message,
-                    }
-                    for c in new_commits
-                ][:max_commits],
-                "total": len(new_commits),
-            }
-    except Exception as err:
-        logging.warning("Can't check for new version: %s", err)
-        raise err
+            tracking = head.tracking_branch()
+            # inspect remote HEAD for that branch
+            output = repo.git.ls_remote("--heads", tracking.remote_name, tracking.remote_head)
+            remote_head_hexsha = output.split("\t")[0]
+            if remote_head_hexsha == head.commit.hexsha:
+                # hashes the same, we're up-to-date with the remote
+                return
+            else:
+                logging.info("HEAD on remote is different, new commit(s) available for '%s'", folder)
+                logging.info("HEAD(remote): %s, HEAD(local): %s", remote_head_hexsha, head.commit.hexsha)
+                # need to fetch new code locally
+                # usually one remotes, but just in case...
+                for remote in repo.remotes:
+                    remote.fetch()
+            # now identify new commits
+            new_commits = [commit for commit in tracking.commit.iter_items(repo, f"{head.path}..{tracking.path}")]
+            if new_commits:
+                new_info = {
+                    "latest": new_commits[0].hexsha[:6],
+                    "commits": [
+                        {
+                            "hash": c.hexsha[:6],
+                            "url": repo_url and os.path.join(repo_url, "commit", c.hexsha) or None,
+                            "date": c.committed_datetime.isoformat(),
+                            "message": c.message,
+                        }
+                        for c in new_commits
+                    ][:max_commits],
+                    "total": len(new_commits),
+                }
+        except Exception as err:
+            logging.warning("Can't check for new version: %s", err)
+            raise err
 
-    return new_info
+        return new_info
 
 
 def get_version(folder):
@@ -181,38 +183,40 @@ def get_version(folder):
     except InvalidGitRepositoryError:
         logging.warning("Not a valid git repository for folder '%s', skipped for getting its version.", folder)
         return
-    try:
-        # Get URL from actual remote branch name that is being tracked.
-        # do not assume that the active branch is tracking origin,
-        # or if it is tracking anything, or if the alias origin exists
-        remote_name = repo.active_branch.tracking_branch().remote_name
-        url = repo.remote(remote_name).url
-    except Exception:  # pylint: disable=W0702
-        # it is possible that the active branch is not tracking anything
-        url = None
-    try:
-        commit = repo.head.object.hexsha[:6]
-        commitdate = repo.head.object.committed_datetime.isoformat()
-    except Exception as err:
-        logging.warning("can't determine app commit hash: %s", err)
-        commit = "unknown"
-        commitdate = "unknown"
 
-    try:
-        return {
-            "branch": repo.active_branch.name,
-            "commit": commit,
-            "date": commitdate,
-            "giturl": url,
-        }
-    except Exception as err:
-        logging.warning("can't determine app version, assuming HEAD detached': %s", err)
-        return {
-            "branch": "HEAD detached",
-            "commit": commit,
-            "date": commitdate,
-            "giturl": url,
-        }
+    with repo:
+        try:
+            # Get URL from actual remote branch name that is being tracked.
+            # do not assume that the active branch is tracking origin,
+            # or if it is tracking anything, or if the alias origin exists
+            remote_name = repo.active_branch.tracking_branch().remote_name
+            url = repo.remote(remote_name).url
+        except Exception:  # pylint: disable=W0702
+            # it is possible that the active branch is not tracking anything
+            url = None
+        try:
+            commit = repo.head.object.hexsha[:6]
+            commitdate = repo.head.object.committed_datetime.isoformat()
+        except Exception as err:
+            logging.warning("can't determine app commit hash: %s", err)
+            commit = "unknown"
+            commitdate = "unknown"
+
+        try:
+            return {
+                "branch": repo.active_branch.name,
+                "commit": commit,
+                "date": commitdate,
+                "giturl": url,
+            }
+        except Exception as err:
+            logging.warning("can't determine app version, assuming HEAD detached': %s", err)
+            return {
+                "branch": "HEAD detached",
+                "commit": commit,
+                "date": commitdate,
+                "giturl": url,
+            }
 
 
 def set_versions(config, app_folder):
