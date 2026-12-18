@@ -248,6 +248,18 @@ INDEX_CONFIG = {
     },
 }
 
+# Hub-wide default for force merging an index after indexing, in the post-index step.
+# The merge completes before the index is registered as ready, so a snapshot taken
+# afterwards is already merged and needs no merge on the cluster it is restored to.
+# On a large index it takes hours. A build config's own "force_merge" param overrides
+# this default. Value is a bool, or an int for the number of segments per shard
+# (True means 1).
+INDEX_FORCE_MERGE = ConfigurationDefault(
+    default=False,
+    desc="Hub-wide default for force merging an index after indexing (bool, or int for the "
+    "number of segments per shard). A build config's own 'force_merge' overrides it.",
+)
+
 # Snapshot environment configuration
 SNAPSHOT_CONFIG = {}
 
