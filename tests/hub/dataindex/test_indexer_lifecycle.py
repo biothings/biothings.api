@@ -262,3 +262,156 @@ def test_snapshot_lookup_cannot_find_index_until_post_succeeds(monkeypatch, data
 
     build_doc = snapshooter.SnapshotEnv._doc(snapshot_env, "test_index")
     assert build_doc["_id"] == "test_build"
+
+
+def make_collection(**build_config):
+    doc = make_build_doc()
+    doc["build_config"].update(build_config)
+    return FakeSrcBuildCollection([doc])
+
+
+def fake_force_merge(calls, observe=None, error=None):
+    async def force_merge_index(client, index, max_num_segments, *, logger):
+        calls.append((index, max_num_segments))
+        if observe:
+            observe()
+        if error:
+            raise error
+        return {"status": "merged", "max_num_segments": max_num_segments, "segments_before": 75, "segments_after": 3}
+
+    return force_merge_index
+
+
+@pytest.mark.parametrize(
+    "hub_default, build_config, expected",
+    [
+        (False, {}, None),
+        (True, {}, 1),
+        (True, {"force_merge": False}, None),
+        (False, {"force_merge": 3}, 3),
+    ],
+)
+def test_force_merge_setting_comes_from_the_build_config_or_else_the_hub(
+    root_configuration, dataindex_modules, hub_default, build_config, expected
+):
+    indexer_module, _ = dataindex_modules
+    root_configuration.override({"INDEX_FORCE_MERGE": hub_default})
+
+    indexer = make_indexer(make_collection(**build_config), indexer_module.Indexer)
+
+    assert indexer.force_merge == expected
+
+
+def test_an_invalid_force_merge_value_is_refused_before_indexing(dataindex_modules):
+    indexer_module, _ = dataindex_modules
+
+    with pytest.raises(ValueError, match="force_merge"):
+        make_indexer(make_collection(force_merge="yes"), indexer_module.Indexer)
+
+
+def test_force_merge_runs_after_post_index_and_before_the_index_is_registered(monkeypatch, dataindex_modules):
+    indexer_module, _ = dataindex_modules
+    lifecycle_indexer = make_lifecycle_indexer_class(indexer_module)
+    collection = make_collection(force_merge=True)
+    calls = []
+    order = []
+
+    def observe():
+        order.append("force_merge")
+        assert "test_index" not in collection.find_one({"_id": "test_build"}).get("index", {})
+
+    # Overrides post_index() without calling super(), as a subclass may.
+    class OverridingIndexer(lifecycle_indexer):
+        async def post_index(self, *args, **kwargs):
+            order.append("post_index")
+            return await super().post_index(*args, **kwargs)
+
+    monkeypatch.setattr(indexer_module, "get_src_build", lambda: collection)
+    monkeypatch.setattr(indexer_module, "force_merge_index", fake_force_merge(calls, observe))
+
+    asyncio.run(make_indexer(collection, OverridingIndexer).index(object(), steps=("pre", "index", "post")))
+
+    assert order == ["post_index", "force_merge"]
+    assert calls == [("test_index", 1)]
+    registered = collection.find_one({"_id": "test_build"})["index"]["test_index"]
+    assert registered["force_merge"] == {
+        "status": "merged",
+        "max_num_segments": 1,
+        "segments_before": 75,
+        "segments_after": 3,
+    }
+    # Results from post_index() and the earlier steps are kept.
+    assert registered["post"] == {"embeddings": "done", "force_merge": "done"}
+    assert registered["environment"] == "local"
+    assert registered["host"] == "http://localhost:9200"
+
+
+def test_a_failed_force_merge_does_not_fail_the_build(monkeypatch, dataindex_modules):
+    indexer_module, _ = dataindex_modules
+    lifecycle_indexer = make_lifecycle_indexer_class(indexer_module)
+    collection = make_collection(force_merge=True)
+    calls = []
+    monkeypatch.setattr(indexer_module, "get_src_build", lambda: collection)
+    monkeypatch.setattr(
+        indexer_module, "force_merge_index", fake_force_merge(calls, error=RuntimeError("merge task lost"))
+    )
+
+    asyncio.run(make_indexer(collection, lifecycle_indexer).index(object(), steps=("pre", "index", "post")))
+
+    build_doc = collection.find_one({"_id": "test_build"})
+    assert build_doc["jobs"][-1]["step"] == "post-index"
+    assert build_doc["jobs"][-1]["status"] == "success"
+    assert build_doc["index"]["test_index"]["force_merge"] == {
+        "max_num_segments": 1,
+        "status": "failed",
+        "error": "merge task lost",
+    }
+
+
+@pytest.mark.parametrize(
+    "build_config, run_option, expected_calls",
+    [
+        ({"force_merge": True}, False, []),
+        ({}, 4, [("test_index", 4)]),
+    ],
+)
+def test_force_merge_can_be_overridden_for_one_run(
+    monkeypatch, dataindex_modules, build_config, run_option, expected_calls
+):
+    indexer_module, _ = dataindex_modules
+    lifecycle_indexer = make_lifecycle_indexer_class(indexer_module)
+    collection = make_collection(**build_config)
+    calls = []
+    monkeypatch.setattr(indexer_module, "get_src_build", lambda: collection)
+    monkeypatch.setattr(indexer_module, "force_merge_index", fake_force_merge(calls))
+
+    asyncio.run(
+        make_indexer(collection, lifecycle_indexer).index(
+            object(), steps=("pre", "index", "post"), force_merge=run_option
+        )
+    )
+
+    assert calls == expected_calls
+
+
+def test_the_cold_hot_indexer_passes_a_force_merge_override_to_the_hot_indexer_only(dataindex_modules):
+    indexer_module, _ = dataindex_modules
+    received = {"cold": [], "hot": []}
+
+    class RecordingIndexer:
+        def __init__(self, name):
+            self.name = name
+
+        async def index(self, job_manager, **kwargs):
+            received[self.name].append(kwargs)
+            return {}
+
+    cold_hot = object.__new__(indexer_module.ColdHotIndexer)
+    cold_hot.cold, cold_hot.hot = RecordingIndexer("cold"), RecordingIndexer("hot")
+
+    asyncio.run(cold_hot.index(object(), force_merge=2))
+    asyncio.run(cold_hot.index(object()))
+
+    assert received["hot"][0]["force_merge"] == 2
+    assert "force_merge" not in received["cold"][0]
+    assert "force_merge" not in received["hot"][1]
