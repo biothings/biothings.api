@@ -1973,9 +1973,11 @@ class DockerContainerDumper(BaseDumper):
         - container_name: (Optional) If this param is provided, the `image` param will be discard when dumper run.
         - path: (Required) path to the remote file inside the Docker container.
         - dump_command: (Required) This command will be run inside the Docker container in order to create the remote file.
-        - keep_container: (Optional) accepted values: true/false, default: false.
+        - keep_container: (Optional) accepted values: true/false.
             - If keep_container=true, the remote container will be persisted.
             - If keep_container=false, the remote container will be removed in the end of dump step.
+            - If omitted, the `keep_container` label of the Docker image decides (see "Container metadata" below).
+              An image without that label behaves as keep_container=false.
         - get_version_cmd: (Optional) The custom command for checking release version of local and remote file. Note that:
             - This command must run-able in both local Hub (for checking local file) and remote container (for checking remote file).
             - "{}" MUST exists in the command, it will be replace by the data file path when dumper runs,
