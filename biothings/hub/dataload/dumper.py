@@ -2,11 +2,13 @@ import asyncio
 import concurrent.futures
 import email.utils
 import inspect
+import json
 import multiprocessing
 import os
 import os.path
 import pprint
 import re
+import shutil
 import stat
 import subprocess
 import time
@@ -30,6 +32,15 @@ try:
 except ImportError:
     docker_avail = False
 
+try:
+    from kubernetes import client as k8s_client, config as k8s_config
+    from kubernetes.client.rest import ApiException as K8sApiException
+    from urllib3.exceptions import HTTPError as UrllibHTTPError
+
+    kubernetes_avail = True
+except ImportError:
+    kubernetes_avail = False
+
 import requests
 
 from biothings import config as btconfig
@@ -38,9 +49,10 @@ from biothings.hub.dataload.manager import BaseSourceManager, wait_for_sources
 from biothings.hub.dataload.uploader import set_pending_to_upload
 from biothings.hub.manager import ResourceError
 from biothings.utils.common import first_exception, open_anyfile, rmdashfr, timesofar, untarall
+from biothings.utils.configuration import ConfigurationError
 from biothings.utils.hub_db import get_src_dump
 from biothings.utils.loggers import get_logger
-from biothings.utils.parsers import docker_source_info_parser
+from biothings.utils.parsers import docker_source_info_parser, kubernetes_source_info_parser
 
 logging = btconfig.logger
 
@@ -50,6 +62,10 @@ class DumperException(Exception):
 
 
 class DockerContainerException(Exception):
+    pass
+
+
+class KubernetesJobException(Exception):
     pass
 
 
@@ -1958,9 +1974,11 @@ class DockerContainerDumper(BaseDumper):
         - container_name: (Optional) If this param is provided, the `image` param will be discard when dumper run.
         - path: (Required) path to the remote file inside the Docker container.
         - dump_command: (Required) This command will be run inside the Docker container in order to create the remote file.
-        - keep_container: (Optional) accepted values: true/false, default: false.
+        - keep_container: (Optional) accepted values: true/false.
             - If keep_container=true, the remote container will be persisted.
             - If keep_container=false, the remote container will be removed in the end of dump step.
+            - If omitted, the `keep_container` label of the Docker image decides (see "Container metadata" below).
+              An image without that label behaves as keep_container=false.
         - get_version_cmd: (Optional) The custom command for checking release version of local and remote file. Note that:
             - This command must run-able in both local Hub (for checking local file) and remote container (for checking remote file).
             - "{}" MUST exists in the command, it will be replace by the data file path when dumper runs,
@@ -2448,3 +2466,740 @@ class DockerContainerDumper(BaseDumper):
         """Delete container or restore the container status if necessary, called in the dump method after the dump is done (during the "post" step)"""
         super().post_dump(*args, **kwargs)
         self.delete_or_restore_container()
+
+
+class KubernetesJobDumper(BaseDumper):
+    """
+    Run a Kubernetes Job to produce a data file, wait for it to finish, then read the
+    output from a volume shared by the Hub and the Job's pod (typically a ReadWriteMany PVC).
+
+    Counterpart of DockerContainerDumper. That one execs a command in a remote container
+    and pulls the file over the Docker API; this one needs no file transfer. It follows the
+    same rules: no retries, no limit on the crawl unless wait_timeout sets one, and a dump that produced
+    no new output fails.
+
+    The Job must write the file at `path`. The volume keeps the previous run's file, and a crawler
+    can exit 0 after swallowing its own error, so a Job that ends without a new, non-empty file
+    fails the dump, with the end of the pod's output in the error.
+
+    A finished Job is deleted after the dump, or after JOB_TTL if the dump did not get that far.
+    A Hub restart does not lose a crawl: the next run reattaches to the Job still running.
+    Crawls wait in threads of their own, not in the Hub's: at most MAX_PARALLEL_CRAWLS run at once, and the next
+    ones start as those end. A running crawl shows in the logs, not in the Hub's list of running jobs.
+    Only one dump per source waits for a crawl: another one started meanwhile has nothing to dump.
+
+    The Hub's ServiceAccount needs these rules in the Job's namespace:
+        - batch: jobs: get, list, create, delete. jobs/status: get.
+        - core: pods, pods/log: get, list. podtemplates: get.
+
+    The Job's pod spec comes from one of:
+        - podtemplate: clone an existing core/v1 PodTemplate. Image, command, resources and
+          volumes stay defined there. A PodTemplate never runs on its own, so this
+          source's SCHEDULE is the only trigger.
+        - podtemplate + image (+ command): clone the PodTemplate, then run this image (and command)
+          in its only container. Many sources can then share one PodTemplate that holds what they
+          have in common (volumes, resources, secrets) and differ only by image.
+        - image (+ command): build a one-off Job from an image, no PodTemplate needed.
+    Each of them accepts memory, for a crawler that needs another amount than the others.
+
+    podtemplate can list several names, separated by commas: the first PodTemplate that exists is
+    used. A source can then name its own PodTemplate first and a shared one after it, and get its
+    own only once it is created:
+        podtemplate=dataverse-crawler-template,nde-crawler-template
+
+    The Job is named after the source: <source>-hub-<timestamp>.
+
+    Connections must be defined in config.py under KUBERNETES_CONFIG, Ex:
+        KUBERNETES_CONFIG = {
+            "in-cluster": {"in_cluster": True},
+            "local-dev": {
+                "kubeconfig_path": "~/.kube/config",
+                "context": "my-context",
+            },
+        }
+    KUBERNETES_HOST overrides the connection named in the src_url (same role as DOCKER_HOST).
+    KUBERNETES_JOB_DUMPER_CONFIG replaces the defaults of the constants listed in CONFIGURABLE, Ex:
+        KUBERNETES_JOB_DUMPER_CONFIG = {"MAX_PARALLEL_CRAWLS": 10, "START_TIMEOUT": 1800}
+
+    The data_url should match one of:
+        k8s://CONNECTION_NAME?namespace=NAMESPACE&podtemplate=POD_TEMPLATE_NAME&path=/path/to/file&wait_timeout=21600&keep_job=false  # NOQA
+        k8s://CONNECTION_NAME?namespace=NAMESPACE&podtemplate=OWN_TEMPLATE,SHARED_TEMPLATE&image=IMAGE&tag=TAG&command=["run.sh"]&memory=4Gi&path=/path/to/file  # NOQA
+        k8s://CONNECTION_NAME?namespace=NAMESPACE&image=IMAGE&tag=TAG&command=["python","run.py"]&path=/path/to/file  # NOQA
+
+    Supported params:
+        - namespace: (Required) namespace of the PodTemplate and the Job.
+        - podtemplate: (podtemplate and/or image) PodTemplate to clone the Job from, or a comma-separated
+            list of them, first existing one wins.
+        - image/tag: (podtemplate and/or image) image to run. tag defaults to "latest". With a podtemplate,
+            replaces the image of the PodTemplate's only container.
+        - command: (Optional, needs image) JSON list that overrides the image's entrypoint.
+        - memory: (Optional) memory of the crawl, a whole number of Mi or Gi, at most MAX_MEMORY_GIB. Sets both
+            the request and the limit, so the pod only runs on a node that has it all free. Replaces the memory
+            of the PodTemplate's only container and keeps its other resources. A Job already running keeps its own.
+        - path: (Required) output file path, as mounted in the Hub's container. A release.txt
+            (ISO 8601 timestamp) next to it sets the release. Without one, the release is the UTC time of the dump.
+        - start_timeout: (Optional, default 900) seconds for the pod to start running.
+        - wait_timeout: (Optional, default none) seconds the crawl may run once its pod started. A crawl that
+            takes longer is stopped and fails the dump, so set it well above the longest normal crawl.
+            Without it, a crawl that hangs blocks its source until someone deletes the Job.
+        - keep_job: (Optional, default false) keep the Job after the dump.
+
+    Ex:
+      - k8s://in-cluster?namespace=nde-hub-nonprod&podtemplate=vdj-crawler-template&path=/data/vdj_crawled/data.ndjson
+      - k8s://in-cluster?namespace=nde-hub-nonprod&image=biothings/nde-crawler-vdj&tag=latest&command=["venv/bin/python3.10","ndjson.py"]&path=/data/vdj_crawled/data.ndjson  # NOQA
+    """
+
+    # Constants below that KUBERNETES_JOB_DUMPER_CONFIG can replace, described in default_config.py
+    CONFIGURABLE = (
+        "MAX_PARALLEL_CRAWLS",
+        "MAX_MEMORY_GIB",
+        "START_TIMEOUT",
+        "WAIT_TIMEOUT",
+        "JOB_TTL",
+        "PULL_ERROR_GRACE",
+        "OUTPUT_VISIBILITY_TIMEOUT",
+        "POLL_INTERVAL",
+        "API_ATTEMPTS",
+        "LOG_TAIL_LINES",
+    )
+
+    # Label on every Job this dumper creates. Used to find the source's running Job.
+    JOB_LABEL_KEY = "biothings-hub-dumper-source"
+
+    NAMESPACE = None
+    # PodTemplates to try, in order; POD_TEMPLATE_NAME is the one the last Job was cloned from
+    POD_TEMPLATE_NAMES = None
+    POD_TEMPLATE_NAME = None
+    JOB_IMAGE = None
+    JOB_COMMAND = None
+    JOB_MEMORY = None
+    DATA_PATH = None
+    # Most memory a k8s:// url may ask for. An autoscaler can buy a machine of any size, so a typo
+    # like 400Gi would get one.
+    MAX_MEMORY_GIB = 32
+    # Seconds the Job's pod has to start running: node provisioning plus image pull.
+    # DockerContainerDumper.TIMEOUT plays the same role for container start.
+    START_TIMEOUT = 900
+    # Seconds the crawl may run once its pod started, then its Job is deleted. None waits as long as
+    # it takes, like the Docker exec does: some crawls last hours.
+    WAIT_TIMEOUT = None
+    # Like DockerContainerDumper, a failed run fails the dump and the next scheduled run tries again.
+    BACKOFF_LIMIT = 0
+    # Container waiting reasons that never clear on their own: fail at once.
+    FATAL_WAITING_REASONS = {"InvalidImageName", "CreateContainerConfigError"}
+    # An image pull failure can be a registry hiccup, which clears, or a wrong tag or a missing
+    # platform, which does not. Fail if it lasts this many seconds.
+    PULL_ERROR_REASONS = {"ErrImagePull", "ImagePullBackOff"}
+    PULL_ERROR_GRACE = 300
+    # API statuses worth retrying: throttling and server-side errors. A 403 or a 404 will not change.
+    TRANSIENT_API_STATUSES = {429, 500, 502, 503, 504}
+    API_ATTEMPTS = 5
+    # Lines of pod output kept in the logs and in error messages.
+    LOG_TAIL_LINES = 200
+    POLL_INTERVAL = 5
+    # Seconds to wait for the output to become visible once the Job has ended.
+    # An NFS client (EFS) can serve cached file attributes for up to 60s.
+    OUTPUT_VISIBILITY_TIMEOUT = 65
+    KEEP_JOB = False
+    # Seconds a finished Job is kept, so a failed crawl can be inspected. Unset when KEEP_JOB.
+    JOB_TTL = 72 * 3600
+    # One file download at a time. Does not limit Jobs, MAX_PARALLEL_CRAWLS does.
+    MAX_PARALLEL_DUMP = 1
+    # Crawls that can run at once, for all sources together: a subclass cannot change it for itself.
+    MAX_PARALLEL_CRAWLS = 20
+    _crawl_threads = None  # created by apply_config
+    # Sources with a crawl running or waiting for a thread. Shared by all dumpers.
+    _crawling = set()
+
+    def __init__(self, *args, **kwargs):
+        if not kubernetes_avail:
+            raise ImportError('"kubernetes" package is required for "KubernetesJobDumper" class.')
+        super().__init__(*args, **kwargs)
+        self.job_name = None  # Job created or reused by this run
+        self._source_info = {}  # parsed SRC_URLS[0]
+
+    @classmethod
+    def apply_config(cls, settings):
+        """
+        Replace the class defaults with KUBERNETES_JOB_DUMPER_CONFIG, then create the crawl threads. The values
+        become class attributes, so those of a subclass or a k8s:// url still win. Raise on an unknown name or a
+        wrong value: otherwise a typo would go unnoticed, or fail a dump hours later.
+        """
+        for name, value in settings.items():
+            if name not in cls.CONFIGURABLE:
+                raise ConfigurationError(
+                    f'KUBERNETES_JOB_DUMPER_CONFIG: unknown setting "{name}", use one of {", ".join(cls.CONFIGURABLE)}'
+                )
+            no_limit = name == "WAIT_TIMEOUT" and value is None
+            is_whole_number = isinstance(value, int) and not isinstance(value, bool)  # True is an int
+            if not no_limit and not (is_whole_number and value > 0):
+                raise ConfigurationError(
+                    f"KUBERNETES_JOB_DUMPER_CONFIG: {name} must be a whole number above 0, not {value!r}"
+                )
+            setattr(cls, name, value)
+        cls._crawl_threads = concurrent.futures.ThreadPoolExecutor(
+            cls.MAX_PARALLEL_CRAWLS, thread_name_prefix="k8s-crawl"
+        )
+
+    def init_state(self):
+        super().init_state()
+        # "client" is BatchV1Api (Jobs). CoreV1Api reads PodTemplates and pod logs. Both share one
+        # ApiClient, which owns the connection pool. Kept in _state so __getstate__ blanks them
+        # before pickling.
+        self._state["core_client"] = None
+        self._state["api_client"] = None
+
+    @property
+    def core_client(self):
+        if not self._state["core_client"]:
+            self.prepare_client()
+        return self._state["core_client"]
+
+    @property
+    def source_config(self):
+        if not self._source_info:
+            url = self.__class__.SRC_URLS[0]
+            self._source_info = kubernetes_source_info_parser(url)
+        return self._source_info
+
+    @property
+    def SRC_ROOT_FOLDER(self):
+        if not self.SRC_NAME:
+            raise RuntimeError
+        return os.path.join(btconfig.DATA_ARCHIVE_ROOT, self.SRC_NAME)
+
+    def need_prepare(self):
+        if not self.client:
+            return True
+
+    def prepare_client(self):
+        self.logger.info("Preparing Kubernetes client...")
+        if not isinstance(self.__class__.SRC_URLS, list):
+            raise DumperException("SRC_URLS should be a list")
+        elif not self.__class__.SRC_URLS:
+            raise DumperException("SRC_URLS list is empty")
+        elif len(self.__class__.SRC_URLS) > 1:
+            raise DumperException("SRC_URLS list should contain only one source url string")
+        if not (self._state["client"] and self._state["core_client"]):
+            connection_name = btconfig.KUBERNETES_HOST or self.source_config["connection_name"]
+            k8s_connection = btconfig.KUBERNETES_CONFIG.get(connection_name)
+            if not k8s_connection:
+                raise KubernetesJobException(f'No KUBERNETES_CONFIG entry for connection "{connection_name}"')
+            # Load into this dumper's own Configuration. Without client_configuration, the loaders replace
+            # the process-wide default, and any API client built later would talk to whichever
+            # connection was loaded last.
+            configuration = k8s_client.Configuration()
+            if k8s_connection.get("in_cluster"):
+                k8s_config.load_incluster_config(client_configuration=configuration)
+            else:
+                k8s_config.load_kube_config(
+                    config_file=k8s_connection.get("kubeconfig_path"),
+                    context=k8s_connection.get("context"),
+                    client_configuration=configuration,
+                )
+            api_client = k8s_client.ApiClient(configuration)
+            self._state["api_client"] = api_client
+            self._state["client"] = k8s_client.BatchV1Api(api_client)
+            self._state["core_client"] = k8s_client.CoreV1Api(api_client)
+        self.prepare_dumper_params()
+        return self._state["client"]
+
+    def release_client(self):
+        if self._state["api_client"]:
+            self._state["api_client"].close()
+        self._state["client"] = None
+        self._state["core_client"] = None
+        self._state["api_client"] = None
+
+    def prepare_dumper_params(self):
+        """
+        Load the dumper parameters from the parsed k8s:// URL.
+        Requires namespace, path, and one of podtemplate or image.
+        """
+        self.NAMESPACE = self.source_config.get("namespace")
+        if not self.NAMESPACE:
+            raise DumperException('Missing the required "namespace" parameter')
+        self.POD_TEMPLATE_NAMES = self.source_config.get("podtemplate_names") or []
+        self.POD_TEMPLATE_NAME = None
+        self.JOB_IMAGE = self.source_config.get("job_image")
+        if not self.POD_TEMPLATE_NAMES and not self.JOB_IMAGE:
+            raise DumperException('Either "podtemplate" or "image" must be defined in the data plugin manifest')
+        self.JOB_COMMAND = self.source_config.get("command")
+        if self.JOB_COMMAND and not self.JOB_IMAGE:
+            raise DumperException('"command" needs "image": without it, the PodTemplate sets the command')
+        self.JOB_MEMORY = self._checked_memory(self.source_config.get("memory"))
+        self.set_data_path()
+        if self.source_config.get("start_timeout"):
+            self.START_TIMEOUT = self.source_config["start_timeout"]
+        if self.source_config.get("wait_timeout"):
+            self.WAIT_TIMEOUT = self.source_config["wait_timeout"]
+        if "keep_job" in self.source_config:
+            self.KEEP_JOB = self.source_config["keep_job"]
+
+    def _checked_memory(self, memory):
+        """
+        Return the memory parameter, or None if unset. Raise unless it is a whole number of Mi or Gi within
+        MAX_MEMORY_GIB. Kubernetes accepts other forms that are easy to write by mistake: "4" is 4 bytes.
+        """
+        if memory is None:
+            return None
+        match = re.fullmatch(r"([1-9][0-9]*)(Mi|Gi)", memory)
+        if not match:
+            raise DumperException(f'"memory" must be a whole number of Mi or Gi, like 4Gi, not "{memory}"')
+        mebibytes = int(match[1]) * (1024 if match[2] == "Gi" else 1)
+        if mebibytes > self.MAX_MEMORY_GIB * 1024:
+            raise DumperException(f'"memory" is {memory}, over the maximum of {self.MAX_MEMORY_GIB}Gi (MAX_MEMORY_GIB)')
+        return memory
+
+    def set_data_path(self):
+        self.DATA_PATH = self.source_config.get("path")
+        if not self.DATA_PATH:
+            raise DumperException('Missing the required "path" parameter')
+
+    def get_remote_file(self):
+        if not self.DATA_PATH:
+            self.set_data_path()
+        return self.DATA_PATH
+
+    def _set_memory(self, container):
+        """Set JOB_MEMORY as the request and the limit of the container. Keep its other resources."""
+        resources = container.resources or k8s_client.V1ResourceRequirements()
+        resources.requests = {**(resources.requests or {}), "memory": self.JOB_MEMORY}
+        resources.limits = {**(resources.limits or {}), "memory": self.JOB_MEMORY}
+        container.resources = resources
+
+    def _build_job_spec_from_image(self):
+        if not self.JOB_IMAGE:
+            raise DumperException('"image" must be defined when "podtemplate" is not')
+        container = k8s_client.V1Container(
+            name=self._dns_label(self.src_name),
+            image=self.JOB_IMAGE,
+            command=self.JOB_COMMAND,
+        )
+        if self.JOB_MEMORY:
+            self._set_memory(container)
+        pod_spec = k8s_client.V1PodSpec(containers=[container], restart_policy="Never")
+        template = k8s_client.V1PodTemplateSpec(spec=pod_spec)
+        return self._job_spec(template)
+
+    def _job_spec(self, template):
+        # The Hub stops a crawl that exceeds WAIT_TIMEOUT itself, and reads its logs first. This deadline makes
+        # Kubernetes stop it when the Hub cannot: it is down, or KEEP_JOB forbids the delete. It counts from
+        # the creation of the Job, so it includes the time the pod may take to start.
+        deadline = None if self.WAIT_TIMEOUT is None else self.START_TIMEOUT + self.WAIT_TIMEOUT
+        return k8s_client.V1JobSpec(
+            template=template,
+            backoff_limit=self.BACKOFF_LIMIT,
+            active_deadline_seconds=deadline,
+            # post_dump deletes the Job, but it is skipped on failures, check-only runs and "nothing to dump".
+            # The TTL controller cleans up after those, and after a Hub restart.
+            ttl_seconds_after_finished=None if self.KEEP_JOB else self.JOB_TTL,
+        )
+
+    @staticmethod
+    def _dns_label(name, limit=63):
+        """Return name as a Kubernetes object name: lowercase alphanumerics and "-", at most `limit` long."""
+        label = re.sub(r"[^a-z0-9-]+", "-", name.lower()).strip("-")
+        return label[:limit].rstrip("-") or "job"
+
+    @staticmethod
+    def _api_message(error):
+        """Return the API server's reason, or the text of a connection error. str(ApiException) buries the reason."""
+        if not isinstance(error, K8sApiException):
+            return str(error)
+        try:
+            return json.loads(error.body)["message"]
+        except (TypeError, ValueError, KeyError):
+            return error.reason
+
+    def _read_pod_template(self):
+        """
+        Return the pod template of the first PodTemplate in POD_TEMPLATE_NAMES that exists, with this
+        source's image, command and memory if set, adjusted so that a Job accepts it.
+        """
+        pod_template = None
+        for name in self.POD_TEMPLATE_NAMES:
+            try:
+                pod_template = self.core_client.read_namespaced_pod_template(name, self.NAMESPACE)
+            except K8sApiException as e:
+                if e.status == 404 and name != self.POD_TEMPLATE_NAMES[-1]:
+                    self.logger.info('PodTemplate "%s" not found, trying the next one', name)
+                    continue
+                tried = ", ".join(f'"{n}"' for n in self.POD_TEMPLATE_NAMES)
+                raise KubernetesJobException(
+                    f'Cannot read PodTemplate {tried} in namespace "{self.NAMESPACE}": {self._api_message(e)}'
+                ) from e
+            self.POD_TEMPLATE_NAME = name
+            break
+        template = pod_template.template
+        if self.JOB_IMAGE or self.JOB_MEMORY:
+            containers = template.spec.containers or []
+            if len(containers) != 1:
+                raise KubernetesJobException(
+                    f'PodTemplate "{self.POD_TEMPLATE_NAME}" has {len(containers)} containers: '
+                    '"image" and "memory" can only be set on a single container'
+                )
+            if self.JOB_IMAGE:
+                containers[0].image = self.JOB_IMAGE
+            if self.JOB_COMMAND:
+                containers[0].command = self.JOB_COMMAND
+            if self.JOB_MEMORY:
+                self._set_memory(containers[0])
+        # API defaulting stores an omitted restartPolicy as "Always", which Jobs reject with a 422
+        if template.spec.restart_policy not in ("Never", "OnFailure"):
+            template.spec.restart_policy = "Never"
+        return template
+
+    @staticmethod
+    def _job_condition(job, kind):
+        """Return the Job condition of this type if it is True, else None."""
+        for condition in job.status.conditions or []:
+            if condition.type == kind and condition.status == "True":
+                return condition
+        return None
+
+    @classmethod
+    def _job_state(cls, job):
+        """
+        Return "succeeded", "failed" or "running" from the Job conditions.
+
+        Do not read status.failed: it counts failed pods, and a Job that is still
+        retrying has some. Only the Failed condition means Kubernetes gave up.
+        """
+        if cls._job_condition(job, "Complete"):
+            return "succeeded"
+        if cls._job_condition(job, "Failed"):
+            return "failed"
+        return "running"
+
+    def _find_active_job(self):
+        """
+        Return the name of this source's Job that is still running, or None.
+        After a Hub restart, the next run waits for that crawl instead of starting a second one.
+        """
+        label_selector = f"{self.JOB_LABEL_KEY}={self.src_name}"
+        jobs = self.client.list_namespaced_job(self.NAMESPACE, label_selector=label_selector)
+        for job in jobs.items:
+            if self._job_state(job) == "running":
+                return job.metadata.name
+        return None
+
+    def trigger_job(self):
+        """Create a Job for this source, or reuse the one still running."""
+        active = self._find_active_job()
+        if active:
+            self.job_name = active
+            self.logger.info('Reusing already-active Job "%s"', self.job_name)
+            return
+        if self.POD_TEMPLATE_NAMES:
+            job_spec = self._job_spec(self._read_pod_template())
+        else:
+            job_spec = self._build_job_spec_from_image()
+        suffix = f"-hub-{int(time.time())}"
+        # Named after the source, not the PodTemplate: several sources can share one PodTemplate
+        self.job_name = self._dns_label(self.src_name, 63 - len(suffix)) + suffix
+        job = k8s_client.V1Job(
+            metadata=k8s_client.V1ObjectMeta(
+                name=self.job_name,
+                labels={self.JOB_LABEL_KEY: self.src_name},
+            ),
+            spec=job_spec,
+        )
+        try:
+            self.client.create_namespaced_job(self.NAMESPACE, job)
+        except K8sApiException as e:
+            raise KubernetesJobException(f'Cannot create Job "{self.job_name}": {self._api_message(e)}') from e
+        self.logger.info(
+            'Created Job "%s" from %s%s%s',
+            self.job_name,
+            f'PodTemplate "{self.POD_TEMPLATE_NAME}"' if self.POD_TEMPLATE_NAME else "image spec",
+            f' with image "{self.JOB_IMAGE}"' if self.POD_TEMPLATE_NAME and self.JOB_IMAGE else "",
+            f", {self.JOB_MEMORY} of memory" if self.JOB_MEMORY else "",
+        )
+
+    def _call_api(self, func, *args, **kwargs):
+        """
+        Call the API, retrying the failures that can clear. A crawl can run for hours,
+        and one failed poll must not abandon it.
+        """
+        for attempt in range(1, self.API_ATTEMPTS + 1):
+            try:
+                return func(*args, **kwargs)
+            except (K8sApiException, UrllibHTTPError) as e:
+                message = self._api_message(e)
+                api_error = isinstance(e, K8sApiException)
+                if (api_error and e.status not in self.TRANSIENT_API_STATUSES) or attempt == self.API_ATTEMPTS:
+                    raise KubernetesJobException(f"Kubernetes API call failed: {message}") from e
+                self.logger.warning(
+                    "Kubernetes API call failed (%s), attempt %d of %d", message, attempt, self.API_ATTEMPTS
+                )
+                time.sleep(self.POLL_INTERVAL)
+
+    def _newest_pod(self):
+        """Return the Job's newest pod, the last attempt and the one that explains the outcome, or None."""
+        pods = self.core_client.list_namespaced_pod(self.NAMESPACE, label_selector=f"job-name={self.job_name}")
+        return max(pods.items, key=lambda p: p.metadata.creation_timestamp, default=None)
+
+    def _tail_pod_logs(self, tail_lines=None):
+        try:
+            pod = self._newest_pod()
+            if pod is None:
+                return "(no pod found for job)"
+            return self.core_client.read_namespaced_pod_log(
+                pod.metadata.name, self.NAMESPACE, tail_lines=tail_lines or self.LOG_TAIL_LINES
+            )
+        except (K8sApiException, UrllibHTTPError) as e:
+            # this text ends up in the error of a failed dump: it must not replace that error
+            return f"(could not fetch pod logs: {self._api_message(e)})"
+
+    @staticmethod
+    def _waiting_reason(pod):
+        """Return the reason a container of the pod is waiting for, or None."""
+        for status in (pod and pod.status.container_statuses) or []:
+            if status.state and status.state.waiting:
+                return status.state.waiting.reason
+        return None
+
+    @staticmethod
+    def _pod_diagnosis(pod):
+        """Return one line on why a pod has not started: its phase, unmet conditions and waiting containers."""
+        if pod is None:
+            return "no pod was created"
+        problems = [f"{c.type}: {c.reason}: {c.message}" for c in pod.status.conditions or [] if c.status != "True"]
+        for status in pod.status.container_statuses or []:
+            if status.state and status.state.waiting:
+                waiting = status.state.waiting
+                problems.append(f'container "{status.name}" is waiting: {waiting.reason}: {waiting.message}')
+        diagnosis = f'pod "{pod.metadata.name}" is {pod.status.phase}'
+        return f"{diagnosis} ({'; '.join(problems)})" if problems else diagnosis
+
+    def _fail_to_start(self, pod, why):
+        """Delete the Job, whose pod will not start, and raise. Left alone, the next run would reattach to it."""
+        self._delete_job()
+        raise KubernetesJobException(f'Job "{self.job_name}" {why}: {self._pod_diagnosis(pod)}')
+
+    def _delete_job(self):
+        """
+        Delete this run's Job unless KEEP_JOB is set. A failed delete is logged, not raised,
+        so it cannot hide the dump's own outcome. For a finished Job the TTL cleans up anyway.
+        """
+        if not self.job_name or self.KEEP_JOB:
+            return
+        try:
+            self.client.delete_namespaced_job(self.job_name, self.NAMESPACE, propagation_policy="Background")
+            self.logger.info('Deleted Job "%s"', self.job_name)
+        except (K8sApiException, UrllibHTTPError) as e:
+            if not (isinstance(e, K8sApiException) and e.status == 404):
+                self.logger.warning('Could not delete Job "%s": %s', self.job_name, self._api_message(e))
+
+    def wait_for_job_completion(self):
+        """
+        Block until the Job ends. Raise if it fails, if its pod does not start within
+        START_TIMEOUT, or if the crawl runs longer than WAIT_TIMEOUT.
+
+        In the last two cases the Job is deleted too, unless KEEP_JOB is set: left running, the next run
+        would reattach to it and fail the same way.
+        """
+        waiting_since = time.monotonic()
+        running_since = None
+        pull_error_since = None
+        while True:
+            job = self._call_api(self.client.read_namespaced_job_status, self.job_name, self.NAMESPACE)
+            state = self._job_state(job)
+            if state == "succeeded":
+                # the Job is deleted after the dump, and its logs with it
+                self.logger.info('Job "%s" succeeded. Last output:\n%s', self.job_name, self._tail_pod_logs())
+                return
+            if state == "failed":
+                failure = self._job_condition(job, "Failed")
+                raise KubernetesJobException(
+                    f'Job "{self.job_name}" failed ({failure.reason}): {failure.message}\n{self._tail_pod_logs()}'
+                )
+            now = time.monotonic()
+            if running_since is None:
+                pod = self._call_api(self._newest_pod)
+                if pod is not None and pod.status.phase != "Pending":
+                    running_since = now
+                else:
+                    reason = self._waiting_reason(pod)
+                    if reason in self.PULL_ERROR_REASONS:
+                        pull_error_since = now if pull_error_since is None else pull_error_since
+                    else:
+                        pull_error_since = None
+                    if reason in self.FATAL_WAITING_REASONS or (
+                        pull_error_since is not None and now - pull_error_since >= self.PULL_ERROR_GRACE
+                    ):
+                        self._fail_to_start(pod, "cannot start")
+                    if now - waiting_since >= self.START_TIMEOUT:
+                        self._fail_to_start(pod, f"did not start within {self.START_TIMEOUT}s")
+            elif self.WAIT_TIMEOUT is not None and now - running_since >= self.WAIT_TIMEOUT:
+                logs = self._tail_pod_logs()  # before the delete, which removes the pod and its logs
+                self._delete_job()
+                raise KubernetesJobException(f'Job "{self.job_name}" still running after {self.WAIT_TIMEOUT}s\n{logs}')
+            time.sleep(self.POLL_INTERVAL)
+
+    def remote_is_better(self, remotefile, localfile):
+        raise RuntimeError("KubernetesJobDumper does not use remote_is_better, create_todump_list compares releases")
+
+    @staticmethod
+    def _stat_output(path):
+        """
+        Return (inode, mtime_ns, size) of a file, or None if it is missing.
+
+        Open the file instead of calling stat(): opening makes an NFS client revalidate its
+        cached attributes, while stat() can serve stale ones after another pod replaced the file.
+        """
+        try:
+            fd = os.open(path, os.O_RDONLY)
+        except FileNotFoundError:
+            return None
+        try:
+            stat_result = os.fstat(fd)
+        finally:
+            os.close(fd)
+        return stat_result.st_ino, stat_result.st_mtime_ns, stat_result.st_size
+
+    def _wait_for_new_output(self, path, before):
+        """
+        Return once the file at path is non-empty and differs from `before`, its _stat_output
+        taken before the Job started. Raise if that does not happen within OUTPUT_VISIBILITY_TIMEOUT.
+
+        A successful Job proves nothing: a crawler can swallow its own error and exit 0, and the
+        volume still holds the previous run's file. Any write changes the mtime, and replacing
+        the file by rename changes the inode, so an unchanged file was not written by this Job.
+        """
+        deadline = time.monotonic() + self.OUTPUT_VISIBILITY_TIMEOUT
+        while True:
+            after = self._stat_output(path)
+            if after and after[2] > 0 and (before is None or after[:2] != before[:2]):
+                return
+            if time.monotonic() >= deadline:
+                break
+            time.sleep(self.POLL_INTERVAL)
+        if after is None:
+            problem = "does not exist"
+        elif after[2] == 0:
+            problem = "is empty"
+        else:
+            problem = "was not updated"
+        raise DumperException(f'Job "{self.job_name}" succeeded but {path} {problem}\n{self._tail_pod_logs()}')
+
+    @staticmethod
+    def _release_time(release):
+        return datetime.fromisoformat(release.replace("Z", "+00:00"))
+
+    @classmethod
+    def _read_release(cls, path):
+        """Return the release held by a release.txt, or None if the file is missing. Raise if it is malformed."""
+        try:
+            with open(path, "r") as fh:
+                release = fh.readline(63).strip()
+        except FileNotFoundError:
+            return None
+        try:
+            cls._release_time(release)
+        except ValueError:
+            raise DumperException(f'{path} must hold an ISO 8601 timestamp, found "{release}"') from None
+        return release
+
+    def _release_file(self):
+        return os.path.join(os.path.dirname(self.get_remote_file()), "release.txt")
+
+    def get_release(self):
+        """
+        Return the release of the new output as an ISO 8601 timestamp: the one in the release.txt
+        next to it, else the current UTC time, as DockerContainerDumper does without a get_version_cmd.
+        Override to take it from elsewhere.
+        """
+        return self._read_release(self._release_file()) or datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+    async def create_todump_list(self, force=False, job_manager=None, **kwargs):
+        """
+        Run the Job and queue its output for download, see _crawl. Queue nothing if another dump of this
+        source is already doing so: the first of them to finish would delete the Job the others still watch.
+
+        A coroutine, so that dump() does not run it through the job manager. A crawl can last hours, and there
+        it would hold one of the threads that every other step of the Hub needs. It would also count as a running
+        dumper: an upload of this source would wait for it, and keep all other jobs from starting meanwhile.
+        """
+        if self.src_name in self._crawling:
+            self.logger.warning(
+                'Another dump of "%s" is still waiting for its crawl, skipping this one',
+                self.src_name,
+                extra={"notify": True},
+            )
+            self.to_dump = []
+            return
+        if len(self._crawling) >= self.MAX_PARALLEL_CRAWLS:
+            self.logger.info(
+                '%d crawls are running, "%s" waits for one to end', self.MAX_PARALLEL_CRAWLS, self.src_name
+            )
+        crawl = self._crawl_threads.submit(self._crawl, force)
+        self._crawling.add(self.src_name)
+        # when the crawl ends, not when this coroutine does: cancelling the dump does not stop a running crawl
+        crawl.add_done_callback(lambda _: self._crawling.discard(self.src_name))
+        await asyncio.wrap_future(crawl)
+
+    def _crawl(self, force):
+        """
+        Run the Job, then queue its output for download, with the release.txt if the crawler wrote one.
+        Queue nothing if the release equals the dumped one. Raise if the Job left no new output,
+        or if the new release is older than the dumped one.
+        """
+        if self.need_prepare():
+            self.prepare_client()
+        remote_file = self.get_remote_file()
+        output_before = self._stat_output(remote_file)
+        self.trigger_job()
+        self.wait_for_job_completion()
+        self._wait_for_new_output(remote_file, output_before)
+
+        next_release = self.get_release()
+        if not force and self.current_data_folder:
+            existing_release = self._read_release(os.path.join(self.current_data_folder, "release.txt"))
+            if existing_release:
+                existing_time, next_time = self._release_time(existing_release), self._release_time(next_release)
+                if existing_time == next_time:
+                    self.to_dump = []
+                    return
+                if existing_time > next_time:
+                    raise DumperException(
+                        f"Crawled release {next_release} is older than the dumped release {existing_release}"
+                    )
+
+        self.release = next_release
+        self.to_dump = []
+        release_file = self._release_file()
+        if os.path.exists(release_file):
+            new_release_file = os.path.join(self.new_data_folder, "release.txt")
+            self.to_dump.append({"remote": release_file, "local": os.path.abspath(new_release_file)})
+        new_localfile = os.path.join(self.new_data_folder, os.path.basename(remote_file))
+        self.to_dump.append({"remote": remote_file, "local": os.path.abspath(new_localfile)})
+
+    def download(self, remotefile, localfile):
+        """
+        Hard link the file from the shared volume into the release folder, in place of the one a previous
+        dump of the same release left there. Copy it, with a warning, if the volume does not allow the link.
+        """
+        target_dir = os.path.dirname(localfile)
+        os.makedirs(target_dir, exist_ok=True)
+        if os.path.exists(localfile):
+            if os.path.samefile(remotefile, localfile):
+                return  # already linked, or path is in the release folder: deleting it could lose the output
+            os.unlink(localfile)  # os.link cannot replace a file
+        try:
+            os.link(remotefile, localfile)
+        except OSError as e:
+            self.logger.warning('Cannot hard link "%s" (%s), copying it instead', remotefile, e.strerror)
+            shutil.copy(remotefile, localfile)
+
+    def post_dump(self, *args, **kwargs):
+        """Delete the Job unless KEEP_JOB is set. The clients have no other use after this, so release them."""
+        try:
+            super().post_dump(*args, **kwargs)
+            self._delete_job()
+        finally:
+            self.release_client()
+
+
+KubernetesJobDumper.apply_config(btconfig.KUBERNETES_JOB_DUMPER_CONFIG)
