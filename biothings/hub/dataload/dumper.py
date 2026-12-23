@@ -2492,7 +2492,17 @@ class KubernetesJobDumper(BaseDumper):
         - podtemplate: clone an existing core/v1 PodTemplate. Image, command, resources and
           volumes stay defined there. A PodTemplate never runs on its own, so this
           source's SCHEDULE is the only trigger.
+        - podtemplate + image (+ command): clone the PodTemplate, then run this image (and command)
+          in its only container. Many sources can then share one PodTemplate that holds what they
+          have in common (volumes, resources, secrets) and differ only by image.
         - image (+ command): build a one-off Job from an image, no PodTemplate needed.
+
+    podtemplate can list several names, separated by commas: the first PodTemplate that exists is
+    used. A source can then name its own PodTemplate first and a shared one after it, and get its
+    own only once it is created:
+        podtemplate=dataverse-crawler-template,nde-crawler-template
+
+    The Job is named after the source: <source>-hub-<timestamp>.
 
     Connections must be defined in config.py under KUBERNETES_CONFIG, Ex:
         KUBERNETES_CONFIG = {
@@ -2506,13 +2516,16 @@ class KubernetesJobDumper(BaseDumper):
 
     The data_url should match one of:
         k8s://CONNECTION_NAME?namespace=NAMESPACE&podtemplate=POD_TEMPLATE_NAME&path=/path/to/file&wait_timeout=21600&keep_job=false  # NOQA
+        k8s://CONNECTION_NAME?namespace=NAMESPACE&podtemplate=OWN_TEMPLATE,SHARED_TEMPLATE&image=IMAGE&tag=TAG&command=["run.sh"]&path=/path/to/file  # NOQA
         k8s://CONNECTION_NAME?namespace=NAMESPACE&image=IMAGE&tag=TAG&command=["python","run.py"]&path=/path/to/file  # NOQA
 
     Supported params:
         - namespace: (Required) namespace of the PodTemplate and the Job.
-        - podtemplate: (one of podtemplate/image) PodTemplate to clone the Job from.
-        - image/tag: (one of podtemplate/image) image to run. tag defaults to "latest".
-        - command: (Optional, image only) JSON list that overrides the image's entrypoint.
+        - podtemplate: (podtemplate and/or image) PodTemplate to clone the Job from, or a comma-separated
+            list of them, first existing one wins.
+        - image/tag: (podtemplate and/or image) image to run. tag defaults to "latest". With a podtemplate,
+            replaces the image of the PodTemplate's only container.
+        - command: (Optional, needs image) JSON list that overrides the image's entrypoint.
         - path: (Required) output file path, as mounted in the Hub's container. A release.txt
             (ISO 8601 timestamp) next to it sets the release. Without one, the release is the UTC time of the dump.
         - start_timeout: (Optional, default 900) seconds for the pod to start running.
@@ -2528,6 +2541,8 @@ class KubernetesJobDumper(BaseDumper):
     JOB_LABEL_KEY = "biothings-hub-dumper-source"
 
     NAMESPACE = None
+    # PodTemplates to try, in order; POD_TEMPLATE_NAME is the one the last Job was cloned from
+    POD_TEMPLATE_NAMES = None
     POD_TEMPLATE_NAME = None
     JOB_IMAGE = None
     JOB_COMMAND = None
@@ -2646,11 +2661,14 @@ class KubernetesJobDumper(BaseDumper):
         self.NAMESPACE = self.source_config.get("namespace")
         if not self.NAMESPACE:
             raise DumperException('Missing the required "namespace" parameter')
-        self.POD_TEMPLATE_NAME = self.source_config.get("podtemplate_name")
+        self.POD_TEMPLATE_NAMES = self.source_config.get("podtemplate_names") or []
+        self.POD_TEMPLATE_NAME = None
         self.JOB_IMAGE = self.source_config.get("job_image")
-        if not self.POD_TEMPLATE_NAME and not self.JOB_IMAGE:
+        if not self.POD_TEMPLATE_NAMES and not self.JOB_IMAGE:
             raise DumperException('Either "podtemplate" or "image" must be defined in the data plugin manifest')
         self.JOB_COMMAND = self.source_config.get("command")
+        if self.JOB_COMMAND and not self.JOB_IMAGE:
+            raise DumperException('"command" needs "image": without it, the PodTemplate sets the command')
         self.set_data_path()
         if self.source_config.get("start_timeout"):
             self.START_TIMEOUT = self.source_config["start_timeout"]
@@ -2707,15 +2725,35 @@ class KubernetesJobDumper(BaseDumper):
             return error.reason
 
     def _read_pod_template(self):
-        """Return the pod template of the PodTemplate, adjusted so that a Job accepts it."""
-        try:
-            pod_template = self.core_client.read_namespaced_pod_template(self.POD_TEMPLATE_NAME, self.NAMESPACE)
-        except K8sApiException as e:
-            raise KubernetesJobException(
-                f'Cannot read PodTemplate "{self.POD_TEMPLATE_NAME}" in namespace "{self.NAMESPACE}": '
-                f"{self._api_message(e)}"
-            ) from e
+        """
+        Return the pod template of the first PodTemplate in POD_TEMPLATE_NAMES that exists, with this
+        source's image and command if set, adjusted so that a Job accepts it.
+        """
+        pod_template = None
+        for name in self.POD_TEMPLATE_NAMES:
+            try:
+                pod_template = self.core_client.read_namespaced_pod_template(name, self.NAMESPACE)
+            except K8sApiException as e:
+                if e.status == 404 and name != self.POD_TEMPLATE_NAMES[-1]:
+                    self.logger.info('PodTemplate "%s" not found, trying the next one', name)
+                    continue
+                tried = ", ".join(f'"{n}"' for n in self.POD_TEMPLATE_NAMES)
+                raise KubernetesJobException(
+                    f'Cannot read PodTemplate {tried} in namespace "{self.NAMESPACE}": {self._api_message(e)}'
+                ) from e
+            self.POD_TEMPLATE_NAME = name
+            break
         template = pod_template.template
+        if self.JOB_IMAGE:
+            containers = template.spec.containers or []
+            if len(containers) != 1:
+                raise KubernetesJobException(
+                    f'PodTemplate "{self.POD_TEMPLATE_NAME}" has {len(containers)} containers: '
+                    '"image" can only replace the image of a single container'
+                )
+            containers[0].image = self.JOB_IMAGE
+            if self.JOB_COMMAND:
+                containers[0].command = self.JOB_COMMAND
         # API defaulting stores an omitted restartPolicy as "Always", which Jobs reject with a 422
         if template.spec.restart_policy not in ("Never", "OnFailure"):
             template.spec.restart_policy = "Never"
@@ -2762,12 +2800,13 @@ class KubernetesJobDumper(BaseDumper):
             self.job_name = active
             self.logger.info('Reusing already-active Job "%s"', self.job_name)
             return
-        if self.POD_TEMPLATE_NAME:
+        if self.POD_TEMPLATE_NAMES:
             job_spec = self._job_spec(self._read_pod_template())
         else:
             job_spec = self._build_job_spec_from_image()
         suffix = f"-hub-{int(time.time())}"
-        self.job_name = self._dns_label(self.POD_TEMPLATE_NAME or self.src_name, 63 - len(suffix)) + suffix
+        # Named after the source, not the PodTemplate: several sources can share one PodTemplate
+        self.job_name = self._dns_label(self.src_name, 63 - len(suffix)) + suffix
         job = k8s_client.V1Job(
             metadata=k8s_client.V1ObjectMeta(
                 name=self.job_name,
@@ -2779,7 +2818,12 @@ class KubernetesJobDumper(BaseDumper):
             self.client.create_namespaced_job(self.NAMESPACE, job)
         except K8sApiException as e:
             raise KubernetesJobException(f'Cannot create Job "{self.job_name}": {self._api_message(e)}') from e
-        self.logger.info('Created Job "%s" from %s', self.job_name, self.POD_TEMPLATE_NAME or "image spec")
+        self.logger.info(
+            'Created Job "%s" from %s%s',
+            self.job_name,
+            f'PodTemplate "{self.POD_TEMPLATE_NAME}"' if self.POD_TEMPLATE_NAME else "image spec",
+            f' with image "{self.JOB_IMAGE}"' if self.POD_TEMPLATE_NAME and self.JOB_IMAGE else "",
+        )
 
     def _call_api(self, func, *args, **kwargs):
         """

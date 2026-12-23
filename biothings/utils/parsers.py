@@ -130,9 +130,11 @@ def kubernetes_source_info_parser(url):
 
     :param url: one of
         k8s://CONNECTION_NAME?namespace=NAMESPACE&podtemplate=POD_TEMPLATE_NAME&path=/path/to/file&start_timeout=900&wait_timeout=21600&keep_job=false  # NOQA
+        k8s://CONNECTION_NAME?namespace=NAMESPACE&podtemplate=OWN_TEMPLATE,SHARED_TEMPLATE&image=IMAGE&tag=TAG&path=/path/to/file  # NOQA
         k8s://CONNECTION_NAME?namespace=NAMESPACE&image=IMAGE&tag=TAG&command=["python","run.py"]&path=/path/to/file  # NOQA
         CONNECTION_NAME must be a key of KUBERNETES_CONFIG.
-    :return: dict of parameters. keep_job, wait_timeout and start_timeout are left out when unset.
+    :return: dict of parameters. podtemplate_names is the list of the comma-separated podtemplate names.
+        keep_job, wait_timeout and start_timeout are left out when unset.
     """
     parsed = urlparse(url)
     query = dict(parse_qsl(parsed.query))
@@ -155,7 +157,7 @@ def kubernetes_source_info_parser(url):
     job_image = image and f"{image}:{image_tag}" or None
     source_config = {
         "namespace": query.get("namespace"),
-        "podtemplate_name": query.get("podtemplate"),
+        "podtemplate_names": [name.strip() for name in (query.get("podtemplate") or "").split(",") if name.strip()],
         "job_image": job_image,
         "command": command,
         "path": query.get("path"),

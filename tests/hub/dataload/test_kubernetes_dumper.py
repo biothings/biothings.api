@@ -91,6 +91,8 @@ class FakeCoreApi:
         self.pods = list(pods)
         self.logs = logs or {}
         self.template = template
+        self.templates = None  # name -> PodTemplate; when set, any other name is a 404
+        self.templates_read = []
         self.template_error = None
         self.log_error = None
         self.tail_lines = None  # as asked by the last read_namespaced_pod_log
@@ -105,8 +107,13 @@ class FakeCoreApi:
         return self.logs.get(name, "")
 
     def read_namespaced_pod_template(self, name, namespace):
+        self.templates_read.append(name)
         if self.template_error:
             raise self.template_error
+        if self.templates is not None:
+            if name not in self.templates:
+                raise api_error(404, f'podtemplates "{name}" not found')
+            return self.templates[name]
         return self.template
 
 
@@ -338,7 +345,8 @@ def test_trigger_job_clones_the_pod_template(build):
     dumper = build(batch=batch, core=FakeCoreApi(template=make_pod_template()))
     dumper.trigger_job()
     job = batch.created[0]
-    assert dumper.job_name.startswith("ark-template-hub-")
+    assert dumper.job_name.startswith("ark-hub-")
+    assert dumper.POD_TEMPLATE_NAME == "ark-template"
     assert job.metadata.labels == {KubernetesJobDumper.JOB_LABEL_KEY: "ark"}
     assert job.spec.ttl_seconds_after_finished == 72 * 3600
     assert job.spec.template.spec.containers[0].image == "ark:1"
@@ -358,7 +366,7 @@ def test_trigger_job_makes_the_restart_policy_valid_for_a_job(build, stored, exp
 def test_trigger_job_from_an_image(build):
     batch = FakeBatchApi()
     dumper = build(batch=batch)
-    dumper.POD_TEMPLATE_NAME, dumper.JOB_IMAGE, dumper.JOB_COMMAND = None, "ark:1", ["python", "run.py"]
+    dumper.POD_TEMPLATE_NAMES, dumper.JOB_IMAGE, dumper.JOB_COMMAND = [], "ark:1", ["python", "run.py"]
     dumper.trigger_job()
     spec = batch.created[0].spec
     assert spec.template.spec.restart_policy == "Never"
@@ -380,6 +388,92 @@ def test_missing_pod_template_is_reported_with_the_api_message(build):
     core.template_error = api_error(404, 'podtemplates "ark-template" not found')
     with pytest.raises(KubernetesJobException, match='PodTemplate "ark-template".*not found'):
         build(core=core).trigger_job()
+
+
+def make_shared_template(containers=1):
+    template = make_pod_template()
+    template.template.spec.containers = [
+        k8s_client.V1Container(name=f"crawler-{i}", image="placeholder:0", command=["sleep"]) for i in range(containers)
+    ]
+    return template
+
+
+def test_the_first_pod_template_that_exists_is_cloned(build):
+    batch = FakeBatchApi()
+    core = FakeCoreApi()
+    core.templates = {"shared-template": make_shared_template()}
+    dumper = build(batch=batch, core=core)
+    dumper.POD_TEMPLATE_NAMES = ["ark-template", "shared-template"]
+    dumper.trigger_job()
+    assert core.templates_read == ["ark-template", "shared-template"]
+    assert dumper.POD_TEMPLATE_NAME == "shared-template"
+    assert dumper.job_name.startswith("ark-hub-")
+    assert batch.created[0].metadata.labels == {KubernetesJobDumper.JOB_LABEL_KEY: "ark"}
+
+
+def test_a_source_own_pod_template_wins_over_the_shared_one(build):
+    batch = FakeBatchApi()
+    core = FakeCoreApi()
+    core.templates = {"ark-template": make_pod_template(), "shared-template": make_shared_template()}
+    dumper = build(batch=batch, core=core)
+    dumper.POD_TEMPLATE_NAMES = ["ark-template", "shared-template"]
+    dumper.trigger_job()
+    assert core.templates_read == ["ark-template"]
+    assert batch.created[0].spec.template.spec.containers[0].image == "ark:1"
+
+
+def test_no_existing_pod_template_reports_every_name(build):
+    core = FakeCoreApi()
+    core.templates = {}
+    dumper = build(core=core)
+    dumper.POD_TEMPLATE_NAMES = ["ark-template", "shared-template"]
+    with pytest.raises(KubernetesJobException, match='"ark-template", "shared-template".*"shared-template" not found'):
+        dumper.trigger_job()
+
+
+def test_an_error_other_than_not_found_does_not_fall_back(build):
+    core = FakeCoreApi()
+    core.template_error = api_error(403, "forbidden")
+    dumper = build(core=core)
+    dumper.POD_TEMPLATE_NAMES = ["ark-template", "shared-template"]
+    with pytest.raises(KubernetesJobException, match="forbidden"):
+        dumper.trigger_job()
+    assert core.templates_read == ["ark-template"]
+
+
+def test_the_image_and_command_replace_those_of_the_pod_template(build):
+    batch = FakeBatchApi()
+    dumper = build(batch=batch, core=FakeCoreApi(template=make_shared_template()))
+    dumper.JOB_IMAGE, dumper.JOB_COMMAND = "repo:ark-abc", ["/home/biothings/run-api-crawler.sh"]
+    dumper.trigger_job()
+    container = batch.created[0].spec.template.spec.containers[0]
+    assert container.image == "repo:ark-abc"
+    assert container.command == ["/home/biothings/run-api-crawler.sh"]
+
+
+def test_the_image_alone_keeps_the_command_of_the_pod_template(build):
+    batch = FakeBatchApi()
+    dumper = build(batch=batch, core=FakeCoreApi(template=make_shared_template()))
+    dumper.JOB_IMAGE = "repo:ark-abc"
+    dumper.trigger_job()
+    container = batch.created[0].spec.template.spec.containers[0]
+    assert (container.image, container.command) == ("repo:ark-abc", ["sleep"])
+
+
+def test_the_image_needs_a_pod_template_with_a_single_container(build):
+    dumper = build(core=FakeCoreApi(template=make_shared_template(containers=2)))
+    dumper.JOB_IMAGE = "repo:ark-abc"
+    with pytest.raises(KubernetesJobException, match="has 2 containers"):
+        dumper.trigger_job()
+
+
+def test_a_command_without_an_image_is_rejected(build, monkeypatch):
+    dumper = build()
+    url = 'k8s://in-cluster?namespace=nde&podtemplate=t&command=["run.sh"]&path=/d'
+    monkeypatch.setattr(FakeDumper, "SRC_URLS", [url])
+    dumper._source_info = {}
+    with pytest.raises(DumperException, match='"command" needs "image"'):
+        dumper.prepare_dumper_params()
 
 
 def test_rejected_job_is_reported_with_the_api_message(build):
@@ -491,6 +585,13 @@ def test_parser_reads_the_optional_params():
     url = "k8s://in-cluster?namespace=n&podtemplate=t&path=/d&start_timeout=60&wait_timeout=600&keep_job=true"
     config = kubernetes_source_info_parser(url)
     assert (config["start_timeout"], config["wait_timeout"], config["keep_job"]) == (60, 600, True)
+
+
+def test_parser_splits_the_pod_template_list():
+    url = "k8s://in-cluster?namespace=n&podtemplate=own-template, shared-template&image=repo&tag=ark-1&path=/d"
+    config = kubernetes_source_info_parser(url)
+    assert config["podtemplate_names"] == ["own-template", "shared-template"]
+    assert config["job_image"] == "repo:ark-1"
 
 
 def test_parser_leaves_out_the_unset_optional_params():
@@ -726,10 +827,10 @@ def test_dns_label(name, expected):
     assert KubernetesJobDumper._dns_label(name) == expected
 
 
-def test_a_long_pod_template_name_still_gives_a_valid_job_name(build):
+def test_a_long_source_name_still_gives_a_valid_job_name(build):
     batch = FakeBatchApi()
     dumper = build(batch=batch, core=FakeCoreApi(template=make_pod_template()))
-    dumper.POD_TEMPLATE_NAME = "crawler-" + "x" * 90
+    dumper.src_name = "crawler_" + "x" * 90
     dumper.trigger_job()
     assert len(dumper.job_name) <= 63
     assert re.fullmatch(r"[a-z0-9]([-a-z0-9]*[a-z0-9])?", dumper.job_name)
@@ -740,7 +841,7 @@ def test_a_source_name_with_underscores_gives_valid_names_in_image_mode(build):
     batch = FakeBatchApi()
     dumper = build(batch=batch)
     dumper.src_name = "NCBI_GEO"
-    dumper.POD_TEMPLATE_NAME, dumper.JOB_IMAGE = None, "geo:1"
+    dumper.POD_TEMPLATE_NAMES, dumper.JOB_IMAGE = [], "geo:1"
     dumper.trigger_job()
     assert dumper.job_name.startswith("ncbi-geo-hub-")
     assert batch.created[0].spec.template.spec.containers[0].name == "ncbi-geo"
