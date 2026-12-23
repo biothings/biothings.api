@@ -11,6 +11,8 @@ import json
 import logging
 import os
 import re
+import subprocess
+import sys
 import threading
 import time
 from concurrent.futures import ThreadPoolExecutor
@@ -26,12 +28,14 @@ from kubernetes import client as k8s_client  # noqa: E402
 from kubernetes.client.rest import ApiException  # noqa: E402
 from urllib3.exceptions import ProtocolError  # noqa: E402
 
+from biothings.hub import default_config  # noqa: E402
 from biothings.hub.dataload import dumper as dumper_module  # noqa: E402
 from biothings.hub.dataload.dumper import (  # noqa: E402
     DumperException,
     KubernetesJobDumper,
     KubernetesJobException,
 )
+from biothings.utils.configuration import ConfigurationError, _parse_comments  # noqa: E402
 from biothings.utils.parsers import kubernetes_source_info_parser  # noqa: E402
 
 
@@ -1208,3 +1212,89 @@ def test_post_dump_releases_the_clients_even_when_it_fails(build, base_post_dump
     with pytest.raises(RuntimeError, match="sanity check failed"):
         dumper.post_dump()
     assert dumper._state["client"] is None
+
+
+@pytest.fixture
+def configurable():
+    """A stand-in for KubernetesJobDumper: apply_config changes the class it is called on."""
+
+    class Configurable(FakeDumper):
+        pass
+
+    return Configurable
+
+
+def timeouts(klass, tmp_path, url_params="", **attributes):
+    """Return the start and wait timeouts of a source of this dumper class."""
+    attributes["SRC_URLS"] = [f"k8s://in-cluster?namespace=nde&podtemplate=t&path=/d{url_params}"]
+    dumper = type("Source", (klass,), attributes)(log_folder=str(tmp_path))
+    dumper.prepare_dumper_params()
+    return dumper.START_TIMEOUT, dumper.WAIT_TIMEOUT
+
+
+def test_the_config_replaces_the_defaults_but_not_the_values_of_a_source(configurable, tmp_path):
+    assert timeouts(configurable, tmp_path) == (900, None)
+    configurable.apply_config({"START_TIMEOUT": 1800, "WAIT_TIMEOUT": 7200})
+    assert timeouts(configurable, tmp_path) == (1800, 7200)
+    assert timeouts(configurable, tmp_path, WAIT_TIMEOUT=None) == (1800, None)
+    assert timeouts(configurable, tmp_path, "&wait_timeout=60", WAIT_TIMEOUT=None) == (1800, 60)
+
+
+def test_the_config_sizes_the_crawl_threads(configurable):
+    configurable.apply_config({})
+    assert configurable._crawl_threads._max_workers == 20
+    configurable.apply_config({"MAX_PARALLEL_CRAWLS": 3})
+    assert configurable._crawl_threads._max_workers == 3
+
+
+def test_the_config_can_leave_crawls_without_a_limit(configurable):
+    configurable.WAIT_TIMEOUT = 60
+    configurable.apply_config({"WAIT_TIMEOUT": None})
+    assert configurable.WAIT_TIMEOUT is None
+
+
+@pytest.mark.parametrize("name", ["WAIT_TIMOUT", "wait_timeout", "KEEP_JOB", "BACKOFF_LIMIT"])
+def test_a_setting_that_is_not_configurable_is_rejected(configurable, name):
+    with pytest.raises(ConfigurationError, match=f'unknown setting "{name}", use one of MAX_PARALLEL_CRAWLS'):
+        configurable.apply_config({name: 1})
+
+
+@pytest.mark.parametrize("value", ["1800", 0, -1, 1.5, True, None])
+def test_a_setting_with_a_wrong_value_is_rejected(configurable, value):
+    with pytest.raises(ConfigurationError, match=f"START_TIMEOUT must be a whole number above 0, not {value!r}"):
+        configurable.apply_config({"START_TIMEOUT": value})
+    assert configurable.START_TIMEOUT == 900
+
+
+def test_every_configurable_constant_is_described_with_its_default():
+    described = dict(re.findall(r"^# - ([A-Z_]+) \((\w+)", Path(default_config.__file__).read_text(), re.M))
+    assert described == {name: str(getattr(KubernetesJobDumper, name)) for name in KubernetesJobDumper.CONFIGURABLE}
+
+
+def test_the_config_cannot_be_changed_from_the_hub():
+    """A mistake saved there would keep the Hub from starting, and so from being corrected there."""
+    setting = _parse_comments(default_config, default_config)["KUBERNETES_JOB_DUMPER_CONFIG"]
+    assert setting["readonly"]
+    assert "MAX_PARALLEL_CRAWLS (20)" in setting["description"]
+
+
+@pytest.mark.parametrize(
+    "settings,expected",
+    [("{'MAX_PARALLEL_CRAWLS': 7}", "7 crawls"), ("{'MAX_CRAWLS': 7}", 'unknown setting "MAX_CRAWLS"')],
+)
+def test_the_config_file_of_the_hub_is_applied_when_the_hub_starts(tmp_path, settings, expected):
+    folder = str(tmp_path)
+    names = ("DATA_SRC_SERVER", "DATA_SRC_DATABASE", "DATA_TARGET_SERVER", "DATA_TARGET_DATABASE")
+    lines = [f"{name} = 'unused'" for name in names]
+    lines += [f"{name} = {folder!r}" for name in ("DATA_ARCHIVE_ROOT", "LOG_FOLDER", "RUN_DIR")]
+    lines += ["DATA_HUB_DB_DATABASE = 'hub'", f"KUBERNETES_JOB_DUMPER_CONFIG = {settings}"]
+    lines += [f"HUB_DB_BACKEND = {{'module': 'biothings.utils.sqlite3', 'sqlite_db_folder': {folder!r}}}"]
+    (tmp_path / "config.py").write_text("\n".join(lines))
+    code = (
+        "from biothings.hub.dataload.dumper import KubernetesJobDumper as K\n"
+        "print(K._crawl_threads._max_workers, 'crawls')"
+    )
+    env = {**os.environ, "PYTHONPATH": str(Path(default_config.__file__).parents[2])}
+    env.pop("HUB_CONFIG", None)
+    hub = subprocess.run([sys.executable, "-c", code], cwd=folder, env=env, capture_output=True, text=True, timeout=60)
+    assert expected in hub.stdout + hub.stderr

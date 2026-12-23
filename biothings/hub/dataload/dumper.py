@@ -49,6 +49,7 @@ from biothings.hub.dataload.manager import BaseSourceManager, wait_for_sources
 from biothings.hub.dataload.uploader import set_pending_to_upload
 from biothings.hub.manager import ResourceError
 from biothings.utils.common import first_exception, open_anyfile, rmdashfr, timesofar, untarall
+from biothings.utils.configuration import ConfigurationError
 from biothings.utils.hub_db import get_src_dump
 from biothings.utils.loggers import get_logger
 from biothings.utils.parsers import docker_source_info_parser, kubernetes_source_info_parser
@@ -2516,6 +2517,8 @@ class KubernetesJobDumper(BaseDumper):
             },
         }
     KUBERNETES_HOST overrides the connection named in the src_url (same role as DOCKER_HOST).
+    KUBERNETES_JOB_DUMPER_CONFIG replaces the defaults of the constants listed in CONFIGURABLE, Ex:
+        KUBERNETES_JOB_DUMPER_CONFIG = {"MAX_PARALLEL_CRAWLS": 10, "START_TIMEOUT": 1800}
 
     The data_url should match one of:
         k8s://CONNECTION_NAME?namespace=NAMESPACE&podtemplate=POD_TEMPLATE_NAME&path=/path/to/file&wait_timeout=21600&keep_job=false  # NOQA
@@ -2541,6 +2544,19 @@ class KubernetesJobDumper(BaseDumper):
       - k8s://in-cluster?namespace=nde-hub-nonprod&podtemplate=vdj-crawler-template&path=/data/vdj_crawled/data.ndjson
       - k8s://in-cluster?namespace=nde-hub-nonprod&image=biothings/nde-crawler-vdj&tag=latest&command=["venv/bin/python3.10","ndjson.py"]&path=/data/vdj_crawled/data.ndjson  # NOQA
     """
+
+    # Constants below that KUBERNETES_JOB_DUMPER_CONFIG can replace, described in default_config.py
+    CONFIGURABLE = (
+        "MAX_PARALLEL_CRAWLS",
+        "START_TIMEOUT",
+        "WAIT_TIMEOUT",
+        "JOB_TTL",
+        "PULL_ERROR_GRACE",
+        "OUTPUT_VISIBILITY_TIMEOUT",
+        "POLL_INTERVAL",
+        "API_ATTEMPTS",
+        "LOG_TAIL_LINES",
+    )
 
     # Label on every Job this dumper creates. Used to find the source's running Job.
     JOB_LABEL_KEY = "biothings-hub-dumper-source"
@@ -2582,7 +2598,7 @@ class KubernetesJobDumper(BaseDumper):
     MAX_PARALLEL_DUMP = 1
     # Crawls that can run at once, for all sources together: a subclass cannot change it for itself.
     MAX_PARALLEL_CRAWLS = 20
-    _crawl_threads = concurrent.futures.ThreadPoolExecutor(MAX_PARALLEL_CRAWLS, thread_name_prefix="k8s-crawl")
+    _crawl_threads = None  # created by apply_config
     # Sources with a crawl running or waiting for a thread. Shared by all dumpers.
     _crawling = set()
 
@@ -2592,6 +2608,28 @@ class KubernetesJobDumper(BaseDumper):
         super().__init__(*args, **kwargs)
         self.job_name = None  # Job created or reused by this run
         self._source_info = {}  # parsed SRC_URLS[0]
+
+    @classmethod
+    def apply_config(cls, settings):
+        """
+        Replace the class defaults with KUBERNETES_JOB_DUMPER_CONFIG, then create the crawl threads. The values
+        become class attributes, so those of a subclass or a k8s:// url still win. Raise on an unknown name or a
+        wrong value: otherwise a typo would go unnoticed, or fail a dump hours later.
+        """
+        for name, value in settings.items():
+            if name not in cls.CONFIGURABLE:
+                raise ConfigurationError(
+                    f'KUBERNETES_JOB_DUMPER_CONFIG: unknown setting "{name}", use one of {", ".join(cls.CONFIGURABLE)}'
+                )
+            no_limit = name == "WAIT_TIMEOUT" and value is None
+            if not no_limit and (type(value) is not int or value < 1):  # not isinstance: True is an int
+                raise ConfigurationError(
+                    f"KUBERNETES_JOB_DUMPER_CONFIG: {name} must be a whole number above 0, not {value!r}"
+                )
+            setattr(cls, name, value)
+        cls._crawl_threads = concurrent.futures.ThreadPoolExecutor(
+            cls.MAX_PARALLEL_CRAWLS, thread_name_prefix="k8s-crawl"
+        )
 
     def init_state(self):
         super().init_state()
@@ -3123,3 +3161,6 @@ class KubernetesJobDumper(BaseDumper):
             self._delete_job()
         finally:
             self.release_client()
+
+
+KubernetesJobDumper.apply_config(btconfig.KUBERNETES_JOB_DUMPER_CONFIG)

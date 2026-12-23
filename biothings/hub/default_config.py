@@ -173,6 +173,22 @@ KUBERNETES_CONFIG = {
 # Optional. Overrides the connection name in every k8s:// url.
 KUBERNETES_HOST = None
 
+# Optional. Replaces defaults of KubernetesJobDumper for all k8s:// sources, by the name of the constant in the
+# class. Ex: {"MAX_PARALLEL_CRAWLS": 10, "START_TIMEOUT": 1800}. A source that sets its own value, in its k8s:// url
+# or its dumper class, keeps it. Read when the hub starts, which fails on an unknown name or a wrong value. So it
+# can only be changed in the config file: saved from the hub, a mistake would keep the hub from starting again.
+# - MAX_PARALLEL_CRAWLS (20): crawls that run at once, the next ones wait.
+# - START_TIMEOUT (900): seconds a pod has to start running.
+# - WAIT_TIMEOUT (None, no limit): seconds a crawl may run once its pod started.
+# - JOB_TTL (259200, 3 days): seconds Kubernetes keeps a finished Job that the hub did not delete.
+# - PULL_ERROR_GRACE (300): seconds an image pull may keep failing.
+# - OUTPUT_VISIBILITY_TIMEOUT (65): seconds to wait for the output to show up on the shared volume.
+# - POLL_INTERVAL (5): seconds between two checks of a Job.
+# - API_ATTEMPTS (5): tries of a Kubernetes API call that fails for a reason that can clear.
+# - LOG_TAIL_LINES (200): lines of pod output kept in the logs and in errors.
+# - readonly -#
+KUBERNETES_JOB_DUMPER_CONFIG = {}
+
 # * 3. Folders *#
 # Path to a folder to store all downloaded files, logs, caches, etc...
 DATA_ARCHIVE_ROOT = ConfigurationError(
