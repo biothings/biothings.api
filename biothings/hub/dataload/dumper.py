@@ -11,7 +11,6 @@ import re
 import shutil
 import stat
 import subprocess
-import threading
 import time
 from concurrent.futures import ProcessPoolExecutor
 from copy import deepcopy
@@ -2484,7 +2483,8 @@ class KubernetesJobDumper(BaseDumper):
 
     A finished Job is deleted after the dump, or after JOB_TTL if the dump did not get that far.
     A Hub restart does not lose a crawl: the next run reattaches to the Job still running.
-    Each crawl holds one thread of the Hub's thread pool, sized by HUB_MAX_WORKERS, until its Job ends.
+    Crawls wait in threads of their own, not in the Hub's: at most MAX_PARALLEL_CRAWLS run at once, and the next
+    ones start as those end. A running crawl shows in the logs, not in the Hub's list of running jobs.
     Only one dump per source waits for a crawl: another one started meanwhile has nothing to dump.
 
     The Hub's ServiceAccount needs these rules in the Job's namespace:
@@ -2578,11 +2578,13 @@ class KubernetesJobDumper(BaseDumper):
     KEEP_JOB = False
     # Seconds a finished Job is kept, so a failed crawl can be inspected. Unset when KEEP_JOB.
     JOB_TTL = 72 * 3600
-    # One file download at a time. Does not limit Jobs; see create_todump_list.
+    # One file download at a time. Does not limit Jobs, MAX_PARALLEL_CRAWLS does.
     MAX_PARALLEL_DUMP = 1
-    # Sources that a dump of this Hub is crawling. Shared by all dumpers, whose checks run in threads.
+    # Crawls that can run at once, for all sources together: a subclass cannot change it for itself.
+    MAX_PARALLEL_CRAWLS = 20
+    _crawl_threads = concurrent.futures.ThreadPoolExecutor(MAX_PARALLEL_CRAWLS, thread_name_prefix="k8s-crawl")
+    # Sources with a crawl running or waiting for a thread. Shared by all dumpers.
     _crawling = set()
-    _crawling_lock = threading.Lock()
 
     def __init__(self, *args, **kwargs):
         if not kubernetes_avail:
@@ -3034,16 +3036,16 @@ class KubernetesJobDumper(BaseDumper):
         """
         return self._read_release(self._release_file()) or datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
 
-    def create_todump_list(self, force=False, **kwargs):
+    async def create_todump_list(self, force=False, job_manager=None, **kwargs):
         """
         Run the Job and queue its output for download, see _crawl. Queue nothing if another dump of this
-        source is already doing so. Without this, every scheduled run during a long or hung crawl would hold
-        one more thread, and the first of them to finish would delete the Job the others still watch.
+        source is already doing so: the first of them to finish would delete the Job the others still watch.
+
+        A coroutine, so that dump() does not run it through the job manager. A crawl can last hours, and there
+        it would hold one of the threads that every other step of the Hub needs. It would also count as a running
+        dumper: an upload of this source would wait for it, and keep all other jobs from starting meanwhile.
         """
-        with self._crawling_lock:
-            already_crawling = self.src_name in self._crawling
-            self._crawling.add(self.src_name)
-        if already_crawling:
+        if self.src_name in self._crawling:
             self.logger.warning(
                 'Another dump of "%s" is still waiting for its crawl, skipping this one',
                 self.src_name,
@@ -3051,11 +3053,15 @@ class KubernetesJobDumper(BaseDumper):
             )
             self.to_dump = []
             return
-        try:
-            self._crawl(force)
-        finally:
-            with self._crawling_lock:
-                self._crawling.discard(self.src_name)
+        if len(self._crawling) >= self.MAX_PARALLEL_CRAWLS:
+            self.logger.info(
+                '%d crawls are running, "%s" waits for one to end', self.MAX_PARALLEL_CRAWLS, self.src_name
+            )
+        crawl = self._crawl_threads.submit(self._crawl, force)
+        self._crawling.add(self.src_name)
+        # when the crawl ends, not when this coroutine does: cancelling the dump does not stop a running crawl
+        crawl.add_done_callback(lambda _: self._crawling.discard(self.src_name))
+        await asyncio.wrap_future(crawl)
 
     def _crawl(self, force):
         """

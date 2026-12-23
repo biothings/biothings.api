@@ -5,6 +5,7 @@ The fakes encode our reading of the Kubernetes API. They check the dumper's logi
 the API's behavior, which only a real cluster can confirm.
 """
 
+import asyncio
 import errno
 import json
 import logging
@@ -12,6 +13,7 @@ import os
 import re
 import threading
 import time
+from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from types import SimpleNamespace
@@ -234,6 +236,10 @@ def make_crawl_dumper(build, tmp_path, produce=None, previous=None, dumped=None)
     return dumper
 
 
+def create_todump_list(dumper, force=False):
+    asyncio.run(dumper.create_todump_list(force=force))
+
+
 def test_stat_output(tmp_path):
     assert KubernetesJobDumper._stat_output(str(tmp_path / "missing")) is None
     path = tmp_path / "file"
@@ -244,14 +250,14 @@ def test_stat_output(tmp_path):
 
 def test_new_output_is_queued_for_download(build, tmp_path):
     dumper = make_crawl_dumper(build, tmp_path, produce=lambda d: write_output(d, RELEASE_1))
-    dumper.create_todump_list()
+    create_todump_list(dumper)
     assert dumper.release == RELEASE_1
     assert [Path(item["local"]).name for item in dumper.to_dump] == ["release.txt", "data.ndjson"]
 
 
 def test_output_replaced_by_rename_is_new_output(build, tmp_path):
     dumper = make_crawl_dumper(build, tmp_path, previous=RELEASE_1, produce=lambda d: write_output(d, RELEASE_2))
-    dumper.create_todump_list()
+    create_todump_list(dumper)
     assert dumper.release == RELEASE_2
 
 
@@ -264,28 +270,28 @@ def test_output_rewritten_in_place_is_new_output(build, tmp_path):
             os.utime(path, ns=(stat.st_atime_ns, stat.st_mtime_ns + 10**9))  # same inode, newer mtime
 
     dumper = make_crawl_dumper(build, tmp_path, previous=RELEASE_1, produce=rewrite)
-    dumper.create_todump_list()
+    create_todump_list(dumper)
     assert dumper.release == RELEASE_2
 
 
 def test_job_that_wrote_nothing_fails_on_a_clean_volume(build, tmp_path):
     dumper = make_crawl_dumper(build, tmp_path)
     with pytest.raises(DumperException, match="does not exist") as error:
-        dumper.create_todump_list()
+        create_todump_list(dumper)
     assert "crawler log" in str(error.value)
 
 
 def test_job_that_left_the_previous_output_fails(build, tmp_path):
     dumper = make_crawl_dumper(build, tmp_path, previous=RELEASE_1)
     with pytest.raises(DumperException, match="was not updated") as error:
-        dumper.create_todump_list()
+        create_todump_list(dumper)
     assert "crawler log" in str(error.value)
 
 
 def test_job_that_wrote_an_empty_file_fails(build, tmp_path):
     dumper = make_crawl_dumper(build, tmp_path, produce=lambda d: write_output(d, RELEASE_1, content=""))
     with pytest.raises(DumperException, match="is empty"):
-        dumper.create_todump_list()
+        create_todump_list(dumper)
 
 
 def refuse_links(monkeypatch):
@@ -364,7 +370,7 @@ def test_a_forced_dump_of_the_same_release_links_the_new_output(build, tmp_path,
 
     dumper = make_crawl_dumper(build, tmp_path, produce=crawl)
     for _ in range(2):
-        dumper.create_todump_list(force=True)
+        create_todump_list(dumper, force=True)
         assert len(dumper.to_dump) == 2
         for item in dumper.to_dump:
             dumper.download(item["remote"], item["local"])
@@ -392,11 +398,11 @@ def test_a_second_dump_of_a_source_does_nothing_while_the_first_one_waits(build,
     first = make_crawl_dumper(build, tmp_path, produce=crawl)
     second = make_crawl_dumper(build, tmp_path, produce=lambda d: pytest.fail("the second dump waited for the crawl"))
     second.trigger_job = lambda: pytest.fail("the second dump looked for a Job")
-    thread = threading.Thread(target=first.create_todump_list)
+    thread = threading.Thread(target=create_todump_list, args=(first,))
     thread.start()
     try:
         assert crawl.started.wait(10)
-        second.create_todump_list(force=True)
+        create_todump_list(second, force=True)
     finally:
         crawl.release()
         thread.join(10)
@@ -410,11 +416,11 @@ def test_dumps_of_different_sources_do_not_block_each_other(build, tmp_path):
     first = make_crawl_dumper(build, tmp_path / "ark", produce=crawl)
     other = make_crawl_dumper(build, tmp_path / "vdj", produce=lambda d: write_output(d, RELEASE_2))
     other.src_name = "vdj"
-    thread = threading.Thread(target=first.create_todump_list)
+    thread = threading.Thread(target=create_todump_list, args=(first,))
     thread.start()
     try:
         assert crawl.started.wait(10)
-        other.create_todump_list()
+        create_todump_list(other)
     finally:
         crawl.release()
         thread.join(10)
@@ -423,10 +429,109 @@ def test_dumps_of_different_sources_do_not_block_each_other(build, tmp_path):
 
 def test_a_failed_crawl_does_not_block_the_next_dump(build, tmp_path):
     with pytest.raises(DumperException, match="does not exist"):
-        make_crawl_dumper(build, tmp_path).create_todump_list()
+        create_todump_list(make_crawl_dumper(build, tmp_path))
     dumper = make_crawl_dumper(build, tmp_path, produce=lambda d: write_output(d, RELEASE_1))
-    dumper.create_todump_list()
+    create_todump_list(dumper)
     assert dumper.release == RELEASE_1
+
+
+def test_dump_crawls_outside_the_job_manager(build, tmp_path):
+    threads = []
+
+    def crawl(directory):
+        threads.append(threading.current_thread().name)
+        write_output(directory, RELEASE_1)
+
+    dumper = make_crawl_dumper(build, tmp_path, produce=crawl)
+    dumper._state["src_doc"] = {"_id": "ark"}
+    dumper.prepare_client = lambda: None
+    job_manager = SimpleNamespace()  # any use of it fails the dump
+    assert asyncio.run(dumper.dump(job_manager=job_manager, check_only=True)) == RELEASE_1
+    assert [name.split("_")[0] for name in threads] == ["k8s-crawl"]
+
+
+@pytest.fixture
+def one_crawl_at_a_time(monkeypatch):
+    with ThreadPoolExecutor(1) as threads:
+        monkeypatch.setattr(KubernetesJobDumper, "MAX_PARALLEL_CRAWLS", 1)
+        monkeypatch.setattr(KubernetesJobDumper, "_crawl_threads", threads)
+        yield
+
+
+def make_two_sources(build, tmp_path, crawl):
+    """Return a dumper whose crawl is held, and one of another source that records in a list when its Job starts."""
+    first = make_crawl_dumper(build, tmp_path / "ark", produce=crawl)
+    other = make_crawl_dumper(build, tmp_path / "vdj", produce=lambda d: write_output(d, RELEASE_2))
+    other.src_name = "vdj"
+    started = []
+    other.trigger_job = lambda: started.append("vdj")
+    return first, other, started
+
+
+def test_a_crawl_over_the_limit_starts_once_another_one_ends(build, tmp_path, caplog, one_crawl_at_a_time):
+    caplog.set_level(logging.INFO)
+    crawl = HeldCrawl()
+    first, other, started = make_two_sources(build, tmp_path, crawl)
+
+    async def run():
+        dumps = [asyncio.create_task(dumper.create_todump_list()) for dumper in (first, other)]
+        try:
+            assert await asyncio.to_thread(crawl.started.wait, 10)
+            assert started == []  # no Job yet, so its start_timeout does not run
+        finally:
+            crawl.release()
+        await asyncio.gather(*dumps)
+
+    asyncio.run(run())
+    assert started == ["vdj"]
+    assert (first.release, other.release) == (RELEASE_1, RELEASE_2)
+    assert '1 crawls are running, "vdj" waits for one to end' in caplog.text
+
+
+async def cancel(task):
+    task.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await task
+
+
+def test_a_cancelled_dump_keeps_its_source_busy_until_the_crawl_ends(build, tmp_path):
+    crawl = HeldCrawl()
+    first = make_crawl_dumper(build, tmp_path, produce=crawl)
+    second = make_crawl_dumper(build, tmp_path, produce=lambda d: write_output(d, RELEASE_2))
+
+    async def run():
+        dump = asyncio.create_task(first.create_todump_list())
+        try:
+            assert await asyncio.to_thread(crawl.started.wait, 10)
+            await cancel(dump)
+            await second.create_todump_list()
+            assert second.to_dump == []
+        finally:
+            crawl.release()
+        while "ark" in KubernetesJobDumper._crawling:
+            await asyncio.sleep(0.01)
+        await second.create_todump_list()
+
+    asyncio.run(asyncio.wait_for(run(), 20))
+    assert second.release == RELEASE_2
+
+
+def test_a_dump_cancelled_before_its_crawl_starts_frees_its_source(build, tmp_path, one_crawl_at_a_time):
+    crawl = HeldCrawl()
+    first, other, started = make_two_sources(build, tmp_path, crawl)
+
+    async def run():
+        running, waiting = (asyncio.create_task(dumper.create_todump_list()) for dumper in (first, other))
+        try:
+            assert await asyncio.to_thread(crawl.started.wait, 10)
+            await cancel(waiting)
+            assert "vdj" not in KubernetesJobDumper._crawling
+        finally:
+            crawl.release()
+        await running
+
+    asyncio.run(run())
+    assert started == []
 
 
 def write_data_only(directory):
@@ -445,20 +550,20 @@ def test_output_that_becomes_visible_late_is_accepted(build, monkeypatch):
 
 def test_unchanged_release_queues_nothing(build, tmp_path):
     dumper = make_crawl_dumper(build, tmp_path, dumped=RELEASE_1, produce=lambda d: write_output(d, RELEASE_1))
-    dumper.create_todump_list()
+    create_todump_list(dumper)
     assert dumper.to_dump == []
 
 
 def test_force_queues_an_unchanged_release(build, tmp_path):
     dumper = make_crawl_dumper(build, tmp_path, dumped=RELEASE_1, produce=lambda d: write_output(d, RELEASE_1))
-    dumper.create_todump_list(force=True)
+    create_todump_list(dumper, force=True)
     assert len(dumper.to_dump) == 2
 
 
 def test_release_older_than_the_dumped_one_fails(build, tmp_path):
     dumper = make_crawl_dumper(build, tmp_path, dumped=RELEASE_2, produce=lambda d: write_output(d, RELEASE_1))
     with pytest.raises(DumperException, match=f"{RELEASE_1} is older than the dumped release {RELEASE_2}"):
-        dumper.create_todump_list()
+        create_todump_list(dumper)
 
 
 def make_pod_template(restart_policy="Never"):
@@ -792,7 +897,7 @@ def test_parser_leaves_out_the_unset_optional_params():
 
 def test_without_a_release_file_the_release_is_the_current_utc_time(build, tmp_path):
     dumper = make_crawl_dumper(build, tmp_path, produce=write_data_only)
-    dumper.create_todump_list()
+    create_todump_list(dumper)
     age = datetime.now(timezone.utc) - dumper._release_time(dumper.release)
     assert dumper.release.endswith("Z") and timedelta(0) <= age < timedelta(minutes=1)
     assert [Path(item["local"]).name for item in dumper.to_dump] == ["data.ndjson"]
@@ -800,13 +905,13 @@ def test_without_a_release_file_the_release_is_the_current_utc_time(build, tmp_p
 
 def test_a_timestamp_release_is_newer_than_the_dumped_release(build, tmp_path):
     dumper = make_crawl_dumper(build, tmp_path, dumped=RELEASE_1, produce=write_data_only)
-    dumper.create_todump_list()
+    create_todump_list(dumper)
     assert len(dumper.to_dump) == 1
 
 
 def test_the_release_file_is_stripped(build, tmp_path):
     dumper = make_crawl_dumper(build, tmp_path, produce=lambda d: write_output(d, RELEASE_1 + "\n"))
-    dumper.create_todump_list()
+    create_todump_list(dumper)
     assert dumper.release == RELEASE_1
 
 
@@ -814,20 +919,20 @@ def test_the_release_file_is_stripped(build, tmp_path):
 def test_a_malformed_release_file_fails_naming_the_value(build, tmp_path, content):
     dumper = make_crawl_dumper(build, tmp_path, produce=lambda d: write_output(d, content))
     with pytest.raises(DumperException, match="ISO 8601") as error:
-        dumper.create_todump_list()
+        create_todump_list(dumper)
     assert f'"{content}"' in str(error.value)
 
 
 def test_a_malformed_dumped_release_fails(build, tmp_path):
     dumper = make_crawl_dumper(build, tmp_path, dumped="garbage", produce=lambda d: write_output(d, RELEASE_1))
     with pytest.raises(DumperException, match="garbage"):
-        dumper.create_todump_list()
+        create_todump_list(dumper)
 
 
 def test_a_subclass_can_supply_the_release(build, tmp_path):
     dumper = make_crawl_dumper(build, tmp_path, produce=write_data_only)
     dumper.get_release = lambda: "2030-01-01T00:00:00Z"
-    dumper.create_todump_list()
+    create_todump_list(dumper)
     assert dumper.release == "2030-01-01T00:00:00Z"
 
 
