@@ -5,6 +5,7 @@ The fakes encode our reading of the Kubernetes API. They check the dumper's logi
 the API's behavior, which only a real cluster can confirm.
 """
 
+import errno
 import json
 import logging
 import os
@@ -285,6 +286,89 @@ def test_job_that_wrote_an_empty_file_fails(build, tmp_path):
     dumper = make_crawl_dumper(build, tmp_path, produce=lambda d: write_output(d, RELEASE_1, content=""))
     with pytest.raises(DumperException, match="is empty"):
         dumper.create_todump_list()
+
+
+def refuse_links(monkeypatch):
+    """Make os.link fail the way it does between two file systems."""
+
+    def link(src, dst):
+        raise OSError(errno.EXDEV, os.strerror(errno.EXDEV))
+
+    monkeypatch.setattr(dumper_module.os, "link", link)
+
+
+def test_download_links_the_output_into_a_new_folder(build, tmp_path, caplog):
+    remote, local = tmp_path / "data.ndjson", tmp_path / "release" / "data.ndjson"
+    remote.write_text("new")
+    build().download(str(remote), str(local))
+    assert local.samefile(remote)
+    assert not caplog.records
+
+
+def test_download_replaces_an_existing_file_with_a_link(build, tmp_path, caplog):
+    remote, local, old = tmp_path / "data.ndjson", tmp_path / "local.ndjson", tmp_path / "old.ndjson"
+    remote.write_text("new")
+    local.write_text("old")
+    os.link(local, old)  # stands for whoever still uses the replaced file
+    build().download(str(remote), str(local))
+    assert local.samefile(remote)
+    assert old.read_text() == "old"
+    assert not caplog.records
+
+
+def test_download_accepts_a_file_that_is_already_linked(build, tmp_path):
+    remote, local = tmp_path / "release.txt", tmp_path / "local.txt"
+    remote.write_text(RELEASE_1)
+    os.link(remote, local)
+    build().download(str(remote), str(local))
+    assert local.samefile(remote)
+    assert remote.read_text() == RELEASE_1
+
+
+def test_download_does_not_delete_an_output_written_straight_into_the_release_folder(build, tmp_path):
+    output = tmp_path / "data.ndjson"
+    output.write_text("new")
+    build().download(str(output), str(output))
+    assert output.read_text() == "new"
+
+
+def test_download_keeps_the_existing_file_when_the_output_is_gone(build, tmp_path):
+    local = tmp_path / "local.ndjson"
+    local.write_text("old")
+    with pytest.raises(FileNotFoundError):
+        build().download(str(tmp_path / "missing"), str(local))
+    assert local.read_text() == "old"
+
+
+@pytest.mark.parametrize("existing", [None, "old"])
+def test_download_copies_with_a_warning_when_it_cannot_link(build, tmp_path, monkeypatch, caplog, existing):
+    remote, local = tmp_path / "data.ndjson", tmp_path / "local.ndjson"
+    remote.write_text("new")
+    if existing:
+        local.write_text(existing)
+    refuse_links(monkeypatch)
+    build().download(str(remote), str(local))
+    assert local.read_text() == "new"
+    assert not local.samefile(remote)
+    assert f'Cannot hard link "{remote}" ({os.strerror(errno.EXDEV)})' in caplog.text
+
+
+@pytest.mark.parametrize("rewrites_release", [True, False])
+def test_a_forced_dump_of_the_same_release_links_the_new_output(build, tmp_path, rewrites_release):
+    def crawl(directory):
+        if rewrites_release or not (directory / "release.txt").exists():
+            write_output(directory, RELEASE_1)
+        else:
+            (directory / "temp").write_text("{}\n")
+            (directory / "temp").replace(directory / "data.ndjson")
+
+    dumper = make_crawl_dumper(build, tmp_path, produce=crawl)
+    for _ in range(2):
+        dumper.create_todump_list(force=True)
+        assert len(dumper.to_dump) == 2
+        for item in dumper.to_dump:
+            dumper.download(item["remote"], item["local"])
+            assert os.path.samefile(item["remote"], item["local"])
 
 
 class HeldCrawl:

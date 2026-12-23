@@ -3094,12 +3094,20 @@ class KubernetesJobDumper(BaseDumper):
         self.to_dump.append({"remote": remote_file, "local": os.path.abspath(new_localfile)})
 
     def download(self, remotefile, localfile):
-        """Hard link the file from the shared volume into the release folder. Copy if linking fails."""
+        """
+        Hard link the file from the shared volume into the release folder, in place of the one a previous
+        dump of the same release left there. Copy it, with a warning, if the volume does not allow the link.
+        """
         target_dir = os.path.dirname(localfile)
         os.makedirs(target_dir, exist_ok=True)
+        if os.path.exists(localfile):
+            if os.path.samefile(remotefile, localfile):
+                return  # already linked, or path is in the release folder: deleting it could lose the output
+            os.unlink(localfile)  # os.link cannot replace a file
         try:
             os.link(remotefile, localfile)
-        except OSError:
+        except OSError as e:
+            self.logger.warning('Cannot hard link "%s" (%s), copying it instead', remotefile, e.strerror)
             shutil.copy(remotefile, localfile)
 
     def post_dump(self, *args, **kwargs):
