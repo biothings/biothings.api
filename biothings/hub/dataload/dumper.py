@@ -2622,7 +2622,8 @@ class KubernetesJobDumper(BaseDumper):
                     f'KUBERNETES_JOB_DUMPER_CONFIG: unknown setting "{name}", use one of {", ".join(cls.CONFIGURABLE)}'
                 )
             no_limit = name == "WAIT_TIMEOUT" and value is None
-            if not no_limit and (type(value) is not int or value < 1):  # not isinstance: True is an int
+            is_whole_number = isinstance(value, int) and not isinstance(value, bool)  # True is an int
+            if not no_limit and not (is_whole_number and value > 0):
                 raise ConfigurationError(
                     f"KUBERNETES_JOB_DUMPER_CONFIG: {name} must be a whole number above 0, not {value!r}"
                 )
