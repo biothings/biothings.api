@@ -2500,6 +2500,7 @@ class KubernetesJobDumper(BaseDumper):
           in its only container. Many sources can then share one PodTemplate that holds what they
           have in common (volumes, resources, secrets) and differ only by image.
         - image (+ command): build a one-off Job from an image, no PodTemplate needed.
+    Each of them accepts memory, for a crawler that needs another amount than the others.
 
     podtemplate can list several names, separated by commas: the first PodTemplate that exists is
     used. A source can then name its own PodTemplate first and a shared one after it, and get its
@@ -2522,7 +2523,7 @@ class KubernetesJobDumper(BaseDumper):
 
     The data_url should match one of:
         k8s://CONNECTION_NAME?namespace=NAMESPACE&podtemplate=POD_TEMPLATE_NAME&path=/path/to/file&wait_timeout=21600&keep_job=false  # NOQA
-        k8s://CONNECTION_NAME?namespace=NAMESPACE&podtemplate=OWN_TEMPLATE,SHARED_TEMPLATE&image=IMAGE&tag=TAG&command=["run.sh"]&path=/path/to/file  # NOQA
+        k8s://CONNECTION_NAME?namespace=NAMESPACE&podtemplate=OWN_TEMPLATE,SHARED_TEMPLATE&image=IMAGE&tag=TAG&command=["run.sh"]&memory=4Gi&path=/path/to/file  # NOQA
         k8s://CONNECTION_NAME?namespace=NAMESPACE&image=IMAGE&tag=TAG&command=["python","run.py"]&path=/path/to/file  # NOQA
 
     Supported params:
@@ -2532,6 +2533,9 @@ class KubernetesJobDumper(BaseDumper):
         - image/tag: (podtemplate and/or image) image to run. tag defaults to "latest". With a podtemplate,
             replaces the image of the PodTemplate's only container.
         - command: (Optional, needs image) JSON list that overrides the image's entrypoint.
+        - memory: (Optional) memory of the crawl, a whole number of Mi or Gi, at most MAX_MEMORY_GIB. Sets both
+            the request and the limit, so the pod only runs on a node that has it all free. Replaces the memory
+            of the PodTemplate's only container and keeps its other resources. A Job already running keeps its own.
         - path: (Required) output file path, as mounted in the Hub's container. A release.txt
             (ISO 8601 timestamp) next to it sets the release. Without one, the release is the UTC time of the dump.
         - start_timeout: (Optional, default 900) seconds for the pod to start running.
@@ -2548,6 +2552,7 @@ class KubernetesJobDumper(BaseDumper):
     # Constants below that KUBERNETES_JOB_DUMPER_CONFIG can replace, described in default_config.py
     CONFIGURABLE = (
         "MAX_PARALLEL_CRAWLS",
+        "MAX_MEMORY_GIB",
         "START_TIMEOUT",
         "WAIT_TIMEOUT",
         "JOB_TTL",
@@ -2567,7 +2572,11 @@ class KubernetesJobDumper(BaseDumper):
     POD_TEMPLATE_NAME = None
     JOB_IMAGE = None
     JOB_COMMAND = None
+    JOB_MEMORY = None
     DATA_PATH = None
+    # Most memory a k8s:// url may ask for. An autoscaler can buy a machine of any size, so a typo
+    # like 400Gi would get one.
+    MAX_MEMORY_GIB = 32
     # Seconds the Job's pod has to start running: node provisioning plus image pull.
     # DockerContainerDumper.TIMEOUT plays the same role for container start.
     START_TIMEOUT = 900
@@ -2718,6 +2727,7 @@ class KubernetesJobDumper(BaseDumper):
         self.JOB_COMMAND = self.source_config.get("command")
         if self.JOB_COMMAND and not self.JOB_IMAGE:
             raise DumperException('"command" needs "image": without it, the PodTemplate sets the command')
+        self.JOB_MEMORY = self._checked_memory(self.source_config.get("memory"))
         self.set_data_path()
         if self.source_config.get("start_timeout"):
             self.START_TIMEOUT = self.source_config["start_timeout"]
@@ -2725,6 +2735,21 @@ class KubernetesJobDumper(BaseDumper):
             self.WAIT_TIMEOUT = self.source_config["wait_timeout"]
         if "keep_job" in self.source_config:
             self.KEEP_JOB = self.source_config["keep_job"]
+
+    def _checked_memory(self, memory):
+        """
+        Return the memory parameter, or None if unset. Raise unless it is a whole number of Mi or Gi within
+        MAX_MEMORY_GIB. Kubernetes accepts other forms that are easy to write by mistake: "4" is 4 bytes.
+        """
+        if memory is None:
+            return None
+        match = re.fullmatch(r"([1-9][0-9]*)(Mi|Gi)", memory)
+        if not match:
+            raise DumperException(f'"memory" must be a whole number of Mi or Gi, like 4Gi, not "{memory}"')
+        mebibytes = int(match[1]) * (1024 if match[2] == "Gi" else 1)
+        if mebibytes > self.MAX_MEMORY_GIB * 1024:
+            raise DumperException(f'"memory" is {memory}, over the maximum of {self.MAX_MEMORY_GIB}Gi (MAX_MEMORY_GIB)')
+        return memory
 
     def set_data_path(self):
         self.DATA_PATH = self.source_config.get("path")
@@ -2736,6 +2761,13 @@ class KubernetesJobDumper(BaseDumper):
             self.set_data_path()
         return self.DATA_PATH
 
+    def _set_memory(self, container):
+        """Set JOB_MEMORY as the request and the limit of the container. Keep its other resources."""
+        resources = container.resources or k8s_client.V1ResourceRequirements()
+        resources.requests = {**(resources.requests or {}), "memory": self.JOB_MEMORY}
+        resources.limits = {**(resources.limits or {}), "memory": self.JOB_MEMORY}
+        container.resources = resources
+
     def _build_job_spec_from_image(self):
         if not self.JOB_IMAGE:
             raise DumperException('"image" must be defined when "podtemplate" is not')
@@ -2744,6 +2776,8 @@ class KubernetesJobDumper(BaseDumper):
             image=self.JOB_IMAGE,
             command=self.JOB_COMMAND,
         )
+        if self.JOB_MEMORY:
+            self._set_memory(container)
         pod_spec = k8s_client.V1PodSpec(containers=[container], restart_policy="Never")
         template = k8s_client.V1PodTemplateSpec(spec=pod_spec)
         return self._job_spec(template)
@@ -2781,7 +2815,7 @@ class KubernetesJobDumper(BaseDumper):
     def _read_pod_template(self):
         """
         Return the pod template of the first PodTemplate in POD_TEMPLATE_NAMES that exists, with this
-        source's image and command if set, adjusted so that a Job accepts it.
+        source's image, command and memory if set, adjusted so that a Job accepts it.
         """
         pod_template = None
         for name in self.POD_TEMPLATE_NAMES:
@@ -2798,16 +2832,19 @@ class KubernetesJobDumper(BaseDumper):
             self.POD_TEMPLATE_NAME = name
             break
         template = pod_template.template
-        if self.JOB_IMAGE:
+        if self.JOB_IMAGE or self.JOB_MEMORY:
             containers = template.spec.containers or []
             if len(containers) != 1:
                 raise KubernetesJobException(
                     f'PodTemplate "{self.POD_TEMPLATE_NAME}" has {len(containers)} containers: '
-                    '"image" can only replace the image of a single container'
+                    '"image" and "memory" can only be set on a single container'
                 )
-            containers[0].image = self.JOB_IMAGE
+            if self.JOB_IMAGE:
+                containers[0].image = self.JOB_IMAGE
             if self.JOB_COMMAND:
                 containers[0].command = self.JOB_COMMAND
+            if self.JOB_MEMORY:
+                self._set_memory(containers[0])
         # API defaulting stores an omitted restartPolicy as "Always", which Jobs reject with a 422
         if template.spec.restart_policy not in ("Never", "OnFailure"):
             template.spec.restart_policy = "Never"
@@ -2873,10 +2910,11 @@ class KubernetesJobDumper(BaseDumper):
         except K8sApiException as e:
             raise KubernetesJobException(f'Cannot create Job "{self.job_name}": {self._api_message(e)}') from e
         self.logger.info(
-            'Created Job "%s" from %s%s',
+            'Created Job "%s" from %s%s%s',
             self.job_name,
             f'PodTemplate "{self.POD_TEMPLATE_NAME}"' if self.POD_TEMPLATE_NAME else "image spec",
             f' with image "{self.JOB_IMAGE}"' if self.POD_TEMPLATE_NAME and self.JOB_IMAGE else "",
+            f", {self.JOB_MEMORY} of memory" if self.JOB_MEMORY else "",
         )
 
     def _call_api(self, func, *args, **kwargs):

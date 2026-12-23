@@ -728,6 +728,74 @@ def test_a_command_without_an_image_is_rejected(build, monkeypatch):
         dumper.prepare_dumper_params()
 
 
+def build_from_url(build, monkeypatch, params, **kwargs):
+    """A dumper whose source has these url parameters besides namespace and path."""
+    monkeypatch.setattr(FakeDumper, "SRC_URLS", [f"k8s://in-cluster?namespace=nde&path=/d&{params}"])
+    return build(**kwargs)
+
+
+def test_the_memory_replaces_that_of_the_pod_template_and_keeps_its_cpu(build, monkeypatch):
+    batch, template = FakeBatchApi(), make_shared_template()
+    template.template.spec.containers[0].resources = k8s_client.V1ResourceRequirements(
+        requests={"cpu": "250m", "memory": "1Gi"}, limits={"cpu": "1", "memory": "2Gi"}
+    )
+    params = "podtemplate=t&image=repo&tag=ark-1&memory=4Gi"
+    build_from_url(build, monkeypatch, params, batch=batch, core=FakeCoreApi(template=template)).trigger_job()
+    container = batch.created[0].spec.template.spec.containers[0]
+    assert container.image == "repo:ark-1"
+    assert container.resources.requests == {"cpu": "250m", "memory": "4Gi"}
+    assert container.resources.limits == {"cpu": "1", "memory": "4Gi"}
+
+
+def test_the_memory_works_without_an_image_and_without_resources_in_the_pod_template(build, monkeypatch):
+    batch, core = FakeBatchApi(), FakeCoreApi(template=make_shared_template())
+    build_from_url(build, monkeypatch, "podtemplate=t&memory=512Mi", batch=batch, core=core).trigger_job()
+    container = batch.created[0].spec.template.spec.containers[0]
+    assert (container.image, container.command) == ("placeholder:0", ["sleep"])
+    assert container.resources.requests == container.resources.limits == {"memory": "512Mi"}
+
+
+def test_the_memory_applies_to_a_job_built_from_an_image(build, monkeypatch, caplog):
+    caplog.set_level(logging.INFO)
+    batch = FakeBatchApi()
+    build_from_url(build, monkeypatch, "image=ark&tag=1&memory=4Gi", batch=batch).trigger_job()
+    resources = batch.created[0].spec.template.spec.containers[0].resources
+    assert resources.requests == resources.limits == {"memory": "4Gi"}
+    assert "4Gi of memory" in caplog.text
+
+
+def test_without_memory_the_resources_of_the_pod_template_are_kept(build):
+    batch, template = FakeBatchApi(), make_shared_template()
+    resources = k8s_client.V1ResourceRequirements(requests={"memory": "1Gi"}, limits={"memory": "2Gi"})
+    template.template.spec.containers[0].resources = resources
+    dumper = build(batch=batch, core=FakeCoreApi(template=template))
+    dumper.JOB_IMAGE = "repo:ark-abc"
+    dumper.trigger_job()
+    kept = batch.created[0].spec.template.spec.containers[0].resources
+    assert (kept.requests, kept.limits) == ({"memory": "1Gi"}, {"memory": "2Gi"})
+
+
+def test_the_memory_needs_a_pod_template_with_a_single_container(build, monkeypatch):
+    core = FakeCoreApi(template=make_shared_template(containers=2))
+    with pytest.raises(KubernetesJobException, match="has 2 containers"):
+        build_from_url(build, monkeypatch, "podtemplate=t&memory=4Gi", core=core).trigger_job()
+
+
+@pytest.mark.parametrize("memory", ["4", "4GB", "4G", "4gi", "1.5Gi", "0Gi", "-4Gi", "4 Gi", "lots"])
+def test_a_memory_that_is_not_a_number_of_mi_or_gi_is_rejected(build, monkeypatch, memory):
+    with pytest.raises(DumperException, match=f'like 4Gi, not "{re.escape(memory)}"'):
+        build_from_url(build, monkeypatch, f"podtemplate=t&memory={memory}")
+
+
+@pytest.mark.parametrize("memory,accepted", [("32Gi", True), ("32768Mi", True), ("33Gi", False), ("32769Mi", False)])
+def test_the_memory_has_a_maximum(build, monkeypatch, memory, accepted):
+    if accepted:
+        assert build_from_url(build, monkeypatch, f"podtemplate=t&memory={memory}").JOB_MEMORY == memory
+    else:
+        with pytest.raises(DumperException, match="over the maximum of 32Gi"):
+            build_from_url(build, monkeypatch, f"podtemplate=t&memory={memory}")
+
+
 def test_rejected_job_is_reported_with_the_api_message(build):
     batch = FakeBatchApi()
     batch.create_error = api_error(422, "spec.template.spec.restartPolicy: Unsupported value: Always")
@@ -887,6 +955,11 @@ def test_parser_reads_the_optional_params():
     assert (config["start_timeout"], config["wait_timeout"], config["keep_job"]) == (60, 600, True)
 
 
+def test_parser_reads_the_memory():
+    config = kubernetes_source_info_parser("k8s://in-cluster?namespace=n&podtemplate=t&path=/d&memory=4Gi")
+    assert config["memory"] == "4Gi"
+
+
 def test_parser_splits_the_pod_template_list():
     url = "k8s://in-cluster?namespace=n&podtemplate=own-template, shared-template&image=repo&tag=ark-1&path=/d"
     config = kubernetes_source_info_parser(url)
@@ -896,7 +969,7 @@ def test_parser_splits_the_pod_template_list():
 
 def test_parser_leaves_out_the_unset_optional_params():
     config = kubernetes_source_info_parser("k8s://in-cluster?namespace=n&podtemplate=t&path=/d")
-    assert not {"keep_job", "wait_timeout", "start_timeout"} & config.keys()
+    assert not {"memory", "keep_job", "wait_timeout", "start_timeout"} & config.keys()
 
 
 def test_without_a_release_file_the_release_is_the_current_utc_time(build, tmp_path):

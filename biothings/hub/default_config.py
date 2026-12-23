@@ -178,6 +178,7 @@ KUBERNETES_HOST = None
 # or its dumper class, keeps it. Read when the hub starts, which fails on an unknown name or a wrong value. So it
 # can only be changed in the config file: saved from the hub, a mistake would keep the hub from starting again.
 # - MAX_PARALLEL_CRAWLS (20): crawls that run at once, the next ones wait.
+# - MAX_MEMORY_GIB (32): most memory, in GiB, that a k8s:// url may ask for.
 # - START_TIMEOUT (900): seconds a pod has to start running.
 # - WAIT_TIMEOUT (None, no limit): seconds a crawl may run once its pod started.
 # - JOB_TTL (259200, 3 days): seconds Kubernetes keeps a finished Job that the hub did not delete.

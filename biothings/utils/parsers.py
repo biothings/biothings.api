@@ -130,11 +130,11 @@ def kubernetes_source_info_parser(url):
 
     :param url: one of
         k8s://CONNECTION_NAME?namespace=NAMESPACE&podtemplate=POD_TEMPLATE_NAME&path=/path/to/file&start_timeout=900&wait_timeout=21600&keep_job=false  # NOQA
-        k8s://CONNECTION_NAME?namespace=NAMESPACE&podtemplate=OWN_TEMPLATE,SHARED_TEMPLATE&image=IMAGE&tag=TAG&path=/path/to/file  # NOQA
+        k8s://CONNECTION_NAME?namespace=NAMESPACE&podtemplate=OWN_TEMPLATE,SHARED_TEMPLATE&image=IMAGE&tag=TAG&memory=4Gi&path=/path/to/file  # NOQA
         k8s://CONNECTION_NAME?namespace=NAMESPACE&image=IMAGE&tag=TAG&command=["python","run.py"]&path=/path/to/file  # NOQA
         CONNECTION_NAME must be a key of KUBERNETES_CONFIG.
     :return: dict of parameters. podtemplate_names is the list of the comma-separated podtemplate names.
-        keep_job, wait_timeout and start_timeout are left out when unset.
+        memory, keep_job, wait_timeout and start_timeout are left out when unset.
     """
     parsed = urlparse(url)
     query = dict(parse_qsl(parsed.query))
@@ -160,13 +160,14 @@ def kubernetes_source_info_parser(url):
         "podtemplate_names": [name.strip() for name in (query.get("podtemplate") or "").split(",") if name.strip()],
         "job_image": job_image,
         "command": command,
+        "memory": query.get("memory"),
         "path": query.get("path"),
         "connection_name": parsed.netloc,
         "keep_job": keep_job,
         "wait_timeout": wait_timeout,
         "start_timeout": start_timeout,
     }
-    for optional in ("keep_job", "wait_timeout", "start_timeout"):
+    for optional in ("memory", "keep_job", "wait_timeout", "start_timeout"):
         if source_config[optional] is None:
             del source_config[optional]
     return source_config
