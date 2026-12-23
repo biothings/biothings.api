@@ -9,6 +9,7 @@ import json
 import logging
 import os
 import re
+import threading
 import time
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
@@ -284,6 +285,64 @@ def test_job_that_wrote_an_empty_file_fails(build, tmp_path):
     dumper = make_crawl_dumper(build, tmp_path, produce=lambda d: write_output(d, RELEASE_1, content=""))
     with pytest.raises(DumperException, match="is empty"):
         dumper.create_todump_list()
+
+
+class HeldCrawl:
+    """A crawl that runs until release() is called, for tests with several dumps at once."""
+
+    def __init__(self):
+        self.started = threading.Event()
+        self._end = threading.Event()
+
+    def __call__(self, directory):
+        self.started.set()
+        assert self._end.wait(10), "the test never released the crawl"
+        write_output(directory, RELEASE_1)
+
+    def release(self):
+        self._end.set()
+
+
+def test_a_second_dump_of_a_source_does_nothing_while_the_first_one_waits(build, tmp_path, caplog):
+    crawl = HeldCrawl()
+    first = make_crawl_dumper(build, tmp_path, produce=crawl)
+    second = make_crawl_dumper(build, tmp_path, produce=lambda d: pytest.fail("the second dump waited for the crawl"))
+    second.trigger_job = lambda: pytest.fail("the second dump looked for a Job")
+    thread = threading.Thread(target=first.create_todump_list)
+    thread.start()
+    try:
+        assert crawl.started.wait(10)
+        second.create_todump_list(force=True)
+    finally:
+        crawl.release()
+        thread.join(10)
+    assert second.to_dump == []
+    assert 'Another dump of "ark" is still waiting' in caplog.text
+    assert len(first.to_dump) == 2
+
+
+def test_dumps_of_different_sources_do_not_block_each_other(build, tmp_path):
+    crawl = HeldCrawl()
+    first = make_crawl_dumper(build, tmp_path / "ark", produce=crawl)
+    other = make_crawl_dumper(build, tmp_path / "vdj", produce=lambda d: write_output(d, RELEASE_2))
+    other.src_name = "vdj"
+    thread = threading.Thread(target=first.create_todump_list)
+    thread.start()
+    try:
+        assert crawl.started.wait(10)
+        other.create_todump_list()
+    finally:
+        crawl.release()
+        thread.join(10)
+    assert other.release == RELEASE_2
+
+
+def test_a_failed_crawl_does_not_block_the_next_dump(build, tmp_path):
+    with pytest.raises(DumperException, match="does not exist"):
+        make_crawl_dumper(build, tmp_path).create_todump_list()
+    dumper = make_crawl_dumper(build, tmp_path, produce=lambda d: write_output(d, RELEASE_1))
+    dumper.create_todump_list()
+    assert dumper.release == RELEASE_1
 
 
 def write_data_only(directory):
@@ -563,6 +622,54 @@ def test_wait_timeout_counts_from_the_pod_start(build, clock):
     with pytest.raises(KubernetesJobException, match="still running after 1200s"):
         dumper.wait_for_job_completion()
     assert clock.now >= 600 + 1200
+
+
+def test_a_crawl_over_the_wait_timeout_is_deleted_and_the_error_keeps_its_log(build, clock):
+    batch = FakeBatchApi([make_job()])
+    core = FakeCoreApi(pods=[make_pod("p1")], logs={"p1": "stuck on page 41"})
+    delete = batch.delete_namespaced_job
+
+    def delete_with_the_pod(*args, **kwargs):
+        delete(*args, **kwargs)
+        core.pods.clear()  # the pod and its log go away with the Job
+
+    batch.delete_namespaced_job = delete_with_the_pod
+    dumper = build(batch=batch, core=core)
+    dumper.POLL_INTERVAL, dumper.WAIT_TIMEOUT = 60, 600
+    with pytest.raises(KubernetesJobException, match="still running after 600s") as error:
+        dumper.wait_for_job_completion()
+    assert batch.deleted == ["ark-hub-1"]
+    assert "stuck on page 41" in str(error.value)
+
+
+def test_a_failed_delete_does_not_hide_the_wait_timeout(build, clock):
+    batch = FakeBatchApi([make_job()])
+    batch.delete_error = api_error(403, "forbidden")
+    dumper = build(batch=batch, core=FakeCoreApi(pods=[make_pod("p1")]))
+    dumper.POLL_INTERVAL, dumper.WAIT_TIMEOUT = 60, 600
+    with pytest.raises(KubernetesJobException, match="still running after 600s"):
+        dumper.wait_for_job_completion()
+
+
+def test_a_kept_job_is_not_deleted_after_the_wait_timeout(build, clock):
+    batch = FakeBatchApi([make_job()])
+    dumper = build(batch=batch, core=FakeCoreApi(pods=[make_pod("p1")]))
+    dumper.POLL_INTERVAL, dumper.WAIT_TIMEOUT, dumper.KEEP_JOB = 60, 600, True
+    with pytest.raises(KubernetesJobException, match="still running after 600s"):
+        dumper.wait_for_job_completion()
+    assert batch.deleted == []
+
+
+@pytest.mark.parametrize("keep_job", [False, True])
+def test_kubernetes_stops_the_job_once_the_start_and_wait_timeouts_are_over(build, keep_job):
+    """The backstop for a Hub that is down, or that may not delete the Job."""
+    dumper = build()
+    dumper.START_TIMEOUT, dumper.WAIT_TIMEOUT, dumper.KEEP_JOB = 100, 600, keep_job
+    assert dumper._job_spec(make_pod_template().template).active_deadline_seconds == 700
+
+
+def test_a_job_has_no_deadline_without_a_wait_timeout(build):
+    assert build()._job_spec(make_pod_template().template).active_deadline_seconds is None
 
 
 def test_a_job_does_not_retry(build):

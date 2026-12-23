@@ -11,6 +11,7 @@ import re
 import shutil
 import stat
 import subprocess
+import threading
 import time
 from concurrent.futures import ProcessPoolExecutor
 from copy import deepcopy
@@ -2474,7 +2475,8 @@ class KubernetesJobDumper(BaseDumper):
 
     Counterpart of DockerContainerDumper. That one execs a command in a remote container
     and pulls the file over the Docker API; this one needs no file transfer. It follows the
-    same rules: no retries, no limit on the crawl, and a dump that produced no new output fails.
+    same rules: no retries, no limit on the crawl unless wait_timeout sets one, and a dump that produced
+    no new output fails.
 
     The Job must write the file at `path`. The volume keeps the previous run's file, and a crawler
     can exit 0 after swallowing its own error, so a Job that ends without a new, non-empty file
@@ -2483,6 +2485,7 @@ class KubernetesJobDumper(BaseDumper):
     A finished Job is deleted after the dump, or after JOB_TTL if the dump did not get that far.
     A Hub restart does not lose a crawl: the next run reattaches to the Job still running.
     Each crawl holds one thread of the Hub's thread pool, sized by HUB_MAX_WORKERS, until its Job ends.
+    Only one dump per source waits for a crawl: another one started meanwhile has nothing to dump.
 
     The Hub's ServiceAccount needs these rules in the Job's namespace:
         - batch: jobs: get, list, create, delete. jobs/status: get.
@@ -2529,7 +2532,9 @@ class KubernetesJobDumper(BaseDumper):
         - path: (Required) output file path, as mounted in the Hub's container. A release.txt
             (ISO 8601 timestamp) next to it sets the release. Without one, the release is the UTC time of the dump.
         - start_timeout: (Optional, default 900) seconds for the pod to start running.
-        - wait_timeout: (Optional, default none) seconds the crawl may run once its pod started.
+        - wait_timeout: (Optional, default none) seconds the crawl may run once its pod started. A crawl that
+            takes longer is stopped and fails the dump, so set it well above the longest normal crawl.
+            Without it, a crawl that hangs blocks its source until someone deletes the Job.
         - keep_job: (Optional, default false) keep the Job after the dump.
 
     Ex:
@@ -2550,8 +2555,8 @@ class KubernetesJobDumper(BaseDumper):
     # Seconds the Job's pod has to start running: node provisioning plus image pull.
     # DockerContainerDumper.TIMEOUT plays the same role for container start.
     START_TIMEOUT = 900
-    # Seconds the crawl may run once its pod started. None waits as long as it takes, like the
-    # Docker exec does: some crawls last hours.
+    # Seconds the crawl may run once its pod started, then its Job is deleted. None waits as long as
+    # it takes, like the Docker exec does: some crawls last hours.
     WAIT_TIMEOUT = None
     # Like DockerContainerDumper, a failed run fails the dump and the next scheduled run tries again.
     BACKOFF_LIMIT = 0
@@ -2573,8 +2578,11 @@ class KubernetesJobDumper(BaseDumper):
     KEEP_JOB = False
     # Seconds a finished Job is kept, so a failed crawl can be inspected. Unset when KEEP_JOB.
     JOB_TTL = 72 * 3600
-    # One file download at a time. Does not limit Jobs; see _find_active_job.
+    # One file download at a time. Does not limit Jobs; see create_todump_list.
     MAX_PARALLEL_DUMP = 1
+    # Sources that a dump of this Hub is crawling. Shared by all dumpers, whose checks run in threads.
+    _crawling = set()
+    _crawling_lock = threading.Lock()
 
     def __init__(self, *args, **kwargs):
         if not kubernetes_avail:
@@ -2700,9 +2708,14 @@ class KubernetesJobDumper(BaseDumper):
         return self._job_spec(template)
 
     def _job_spec(self, template):
+        # The Hub stops a crawl that exceeds WAIT_TIMEOUT itself, and reads its logs first. This deadline makes
+        # Kubernetes stop it when the Hub cannot: it is down, or KEEP_JOB forbids the delete. It counts from
+        # the creation of the Job, so it includes the time the pod may take to start.
+        deadline = None if self.WAIT_TIMEOUT is None else self.START_TIMEOUT + self.WAIT_TIMEOUT
         return k8s_client.V1JobSpec(
             template=template,
             backoff_limit=self.BACKOFF_LIMIT,
+            active_deadline_seconds=deadline,
             # post_dump deletes the Job, but it is skipped on failures, check-only runs and "nothing to dump".
             # The TTL controller cleans up after those, and after a Hub restart.
             ttl_seconds_after_finished=None if self.KEEP_JOB else self.JOB_TTL,
@@ -2784,7 +2797,7 @@ class KubernetesJobDumper(BaseDumper):
     def _find_active_job(self):
         """
         Return the name of this source's Job that is still running, or None.
-        Stops a second trigger (e.g. a double "Download" click) from starting a duplicate Job.
+        After a Hub restart, the next run waits for that crawl instead of starting a second one.
         """
         label_selector = f"{self.JOB_LABEL_KEY}={self.src_name}"
         jobs = self.client.list_namespaced_job(self.NAMESPACE, label_selector=label_selector)
@@ -2905,8 +2918,8 @@ class KubernetesJobDumper(BaseDumper):
         Block until the Job ends. Raise if it fails, if its pod does not start within
         START_TIMEOUT, or if the crawl runs longer than WAIT_TIMEOUT.
 
-        A pod that cannot start is deleted with its Job, see _fail_to_start. A crawl that is
-        merely slow keeps running, and the next run reattaches to it.
+        In the last two cases the Job is deleted too, unless KEEP_JOB is set: left running, the next run
+        would reattach to it and fail the same way.
         """
         waiting_since = time.monotonic()
         running_since = None
@@ -2941,7 +2954,9 @@ class KubernetesJobDumper(BaseDumper):
                     if now - waiting_since >= self.START_TIMEOUT:
                         self._fail_to_start(pod, f"did not start within {self.START_TIMEOUT}s")
             elif self.WAIT_TIMEOUT is not None and now - running_since >= self.WAIT_TIMEOUT:
-                raise KubernetesJobException(f'Job "{self.job_name}" still running after {self.WAIT_TIMEOUT}s')
+                logs = self._tail_pod_logs()  # before the delete, which removes the pod and its logs
+                self._delete_job()
+                raise KubernetesJobException(f'Job "{self.job_name}" still running after {self.WAIT_TIMEOUT}s\n{logs}')
             time.sleep(self.POLL_INTERVAL)
 
     def remote_is_better(self, remotefile, localfile):
@@ -3020,6 +3035,29 @@ class KubernetesJobDumper(BaseDumper):
         return self._read_release(self._release_file()) or datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
 
     def create_todump_list(self, force=False, **kwargs):
+        """
+        Run the Job and queue its output for download, see _crawl. Queue nothing if another dump of this
+        source is already doing so. Without this, every scheduled run during a long or hung crawl would hold
+        one more thread, and the first of them to finish would delete the Job the others still watch.
+        """
+        with self._crawling_lock:
+            already_crawling = self.src_name in self._crawling
+            self._crawling.add(self.src_name)
+        if already_crawling:
+            self.logger.warning(
+                'Another dump of "%s" is still waiting for its crawl, skipping this one',
+                self.src_name,
+                extra={"notify": True},
+            )
+            self.to_dump = []
+            return
+        try:
+            self._crawl(force)
+        finally:
+            with self._crawling_lock:
+                self._crawling.discard(self.src_name)
+
+    def _crawl(self, force):
         """
         Run the Job, then queue its output for download, with the release.txt if the crawler wrote one.
         Queue nothing if the release equals the dumped one. Raise if the Job left no new output,
