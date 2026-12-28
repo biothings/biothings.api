@@ -37,6 +37,7 @@ from biothings.hub.dataindex.exists_alias import (
     derive_exists_field_aliases,
     store_exists_field_aliases,
 )
+from biothings.hub.dataindex.force_merge import force_merge_index, parse_force_merge
 from biothings.hub.dataindex.indexer_cleanup import Cleaner
 from biothings.hub.dataindex.indexer_payload import (
     DEFAULT_INDEX_MAPPINGS,
@@ -289,6 +290,12 @@ class PostIndexStep(Step):
     state = PostIndexJSR
     method = "post_index"
 
+    async def execute(self, *args, **kwargs):
+        result = await super().execute(*args, **kwargs)
+        # Merge here rather than in Indexer.post_index(), which subclasses override.
+        # The merge completes before the index is registered as ready.
+        return {**(result or {}), **(await self.indexer.run_force_merge())}
+
 
 class _IndexerResult(UserDict):
     def __str__(self):
@@ -341,6 +348,10 @@ class Indexer:
         # Enable with True; an integer sets the minimum subfield count. Zero disables the scan.
         self.exists_alias_scan = _build_doc.build_config.get("exists_field_alias_scan", False)
 
+        # Enable with True; an integer sets the number of segments per shard. Zero disables the merge.
+        # The build config value takes precedence over the hub-wide INDEX_FORCE_MERGE.
+        self.force_merge = parse_force_merge(_build_doc.build_config.get("force_merge", btconfig.INDEX_FORCE_MERGE))
+
         self.setup_log()
         self.pinfo = ProcessInfo(self, indexer_env.get("concurrency", 10))
 
@@ -375,10 +386,16 @@ class Indexer:
             - 'resume': will use an existing index and add missing documents.
             - 'merge': will merge data to an existing index.
             - 'index' (default): will create a new index.
+
+        "force_merge" overrides the force merge setting for this run: True, False,
+        or the number of segments per shard.
         """
 
         steps = kwargs.pop("steps", ("pre", "index", "post"))
         defer_index_registration = kwargs.pop("_defer_index_registration", False)
+        force_merge = kwargs.pop("force_merge", None)
+        if force_merge is not None:
+            self.force_merge = parse_force_merge(force_merge)
         batch_size = kwargs.setdefault("batch_size", 10000)
         # mode = kwargs.setdefault("mode", "index")
         kwargs.setdefault("mode", "index")
@@ -586,6 +603,29 @@ class Indexer:
 
         return {"exists_field_aliases": aliases}
 
+    async def run_force_merge(self):
+        """
+        Force merge the index if enabled, and return a summary to register with the index.
+
+        The "post" step calls this after post_index(), so subclasses need not. It can run for
+        hours on a large index, and the index stays unregistered until it finishes. Safe to repeat.
+        """
+        if not self.force_merge:
+            return {}
+
+        client = AsyncElasticsearch(**self.es_client_args)
+        try:
+            summary = await force_merge_index(client, self.es_index_name, self.force_merge, logger=self.logger)
+        except Exception as exc:
+            # The index is complete without the merge. Run the "post" step again to repeat it.
+            self.logger.exception("Could not force merge the index: %s", exc)
+            return {"force_merge": {"max_num_segments": self.force_merge, "status": "failed", "error": str(exc)[:500]}}
+        finally:
+            await client.close()
+
+        self.logger.info("Force merge: %s", summary)
+        return {"force_merge": summary}
+
 
 class ColdHotIndexer:
     """MongoDB to Elasticsearch 2-pass Indexer.
@@ -632,12 +672,17 @@ class ColdHotIndexer:
         )
         result.append((await cold_task))
 
+        # Only the hot indexer runs the "post" step, where the merge happens.
+        force_merge = kwargs.get("force_merge")
+        hot_options = {} if force_merge is None else {"force_merge": force_merge}
+
         hot_task = self.hot.index(
             job_manager,
             steps=set(ordered_steps) & {"index", "post"},
             batch_size=batch_size,
             ids=ids,
             mode="merge",
+            **hot_options,
         )
         result.append((await hot_task))
 
