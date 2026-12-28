@@ -13,6 +13,7 @@ import stat
 import subprocess
 import time
 from concurrent.futures import ProcessPoolExecutor
+from contextlib import contextmanager
 from copy import deepcopy
 from datetime import datetime, timezone
 from email.message import Message
@@ -2485,7 +2486,8 @@ class KubernetesJobDumper(BaseDumper):
     A finished Job is deleted after the dump, or after JOB_TTL if the dump did not get that far.
     A Hub restart does not lose a crawl: the next run reattaches to the Job still running.
     Crawls wait in threads of their own, not in the Hub's: at most MAX_PARALLEL_CRAWLS run at once, and the next
-    ones start as those end. A running crawl shows in the logs, not in the Hub's list of running jobs.
+    ones start as those end. A running crawl shows in the logs, not in the Hub's list of running jobs. Its source
+    has the status "downloading" meanwhile, so an upload of what was dumped before needs to be forced.
     Only one dump per source waits for a crawl: another one started meanwhile has nothing to dump.
 
     The Hub's ServiceAccount needs these rules in the Job's namespace:
@@ -3134,11 +3136,46 @@ class KubernetesJobDumper(BaseDumper):
             self.logger.info(
                 '%d crawls are running, "%s" waits for one to end', self.MAX_PARALLEL_CRAWLS, self.src_name
             )
-        crawl = self._crawl_threads.submit(self._crawl, force)
-        self._crawling.add(self.src_name)
-        # when the crawl ends, not when this coroutine does: cancelling the dump does not stop a running crawl
-        crawl.add_done_callback(lambda _: self._crawling.discard(self.src_name))
-        await asyncio.wrap_future(crawl)
+        with self._downloading_status():
+            crawl = self._crawl_threads.submit(self._crawl, force)
+            self._crawling.add(self.src_name)
+            # when the crawl ends, not when this coroutine does: cancelling the dump does not stop a running crawl
+            crawl.add_done_callback(lambda _: self._crawling.discard(self.src_name))
+            await asyncio.wrap_future(crawl)
+
+    @contextmanager
+    def _downloading_status(self):
+        """
+        Give the source the status "downloading" while its crawl runs, without the error of its last dump. Then put
+        its last status back: dump() registers the next one, but none if it only checks or finds nothing new.
+        A cancelled dump leaves "canceled", like a Hub restart does.
+
+        Enter it from the event loop, not from the crawl's thread: saving the source notifies the Hub's listeners
+        through a queue that is not thread-safe.
+        """
+        last = self.src_doc.get("download")  # None if the source was never dumped
+        info = {key: value for key, value in (last or {}).items() if key not in ("err", "tb", "time")}
+        if info.get("status") == "success" and not info.get("last_success"):
+            info["last_success"] = info.get("started_at")
+        info.update(status="downloading", started_at=datetime.now().astimezone(), logfile=self.logfile, pid=os.getpid())
+        self._save_download_info(info)
+        try:
+            yield
+        except asyncio.CancelledError:
+            last = {**info, "status": "canceled"}
+            raise
+        finally:
+            self._save_download_info(last)
+
+    def _save_download_info(self, info):
+        """Save only the source's download info: an upload may have changed the rest since the dump started."""
+        src_doc = self.src_dump.find_one({"_id": self.src_name}) or {"_id": self.src_name}
+        if info is None:
+            src_doc.pop("download", None)
+        else:
+            src_doc["download"] = info
+        self.src_dump.save(src_doc)
+        self.src_doc = src_doc
 
     def _crawl(self, force):
         """

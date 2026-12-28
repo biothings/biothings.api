@@ -16,6 +16,7 @@ import sys
 import threading
 import time
 from concurrent.futures import ThreadPoolExecutor
+from copy import deepcopy
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from types import SimpleNamespace
@@ -125,6 +126,27 @@ class FakeCoreApi:
         return self.template
 
 
+class FakeSrcDump:
+    """The Hub's collection of sources, with the only source of the test. Keeps a copy of each save."""
+
+    def __init__(self, doc=None):
+        self.doc = doc
+        self.saves = []
+        self.threads = set()
+
+    def find_one(self, query):
+        return deepcopy(self.doc)
+
+    def save(self, doc):
+        self.doc = deepcopy(doc)
+        self.saves.append(self.doc)
+        self.threads.add(threading.current_thread())
+
+    @property
+    def statuses(self):
+        return [doc.get("download", {}).get("status") for doc in self.saves]
+
+
 class FakeDumper(KubernetesJobDumper):
     SRC_NAME = "ark"
     SRC_URLS = ["k8s://in-cluster?namespace=nde&podtemplate=ark-template&path=/data/ark_crawled/data.ndjson"]
@@ -143,6 +165,8 @@ def build(tmp_path):
             logger=logging.getLogger(__name__),
             client=batch or FakeBatchApi([make_job()]),
             core_client=core or FakeCoreApi(),
+            src_dump=FakeSrcDump(),
+            src_doc={"_id": "ark"},
         )
         dumper.prepare_dumper_params()
         dumper.job_name = "ark-hub-1"
@@ -536,6 +560,155 @@ def test_a_dump_cancelled_before_its_crawl_starts_frees_its_source(build, tmp_pa
 
     asyncio.run(run())
     assert started == []
+
+
+LAST_SUCCESS = datetime(2026, 12, 1, tzinfo=timezone.utc)
+FAILED = {
+    "status": "failed",
+    "started_at": datetime(2026, 12, 2, tzinfo=timezone.utc),
+    "last_success": LAST_SUCCESS,
+    "time": "53m26.64s",
+    "release": RELEASE_1,
+    "data_folder": "/data/ark/1",
+    "err": "the previous Job failed",
+    "tb": "Traceback",
+}
+
+
+def make_known_source(build, tmp_path, download, produce):
+    """Return a dumper of a source with this download info, and an upload, in the Hub."""
+    dumper = make_crawl_dumper(build, tmp_path, produce=produce)
+    dumper.prepare_client = lambda: None
+    doc = {"_id": "ark", "upload": {"jobs": {"ark": {"status": "success"}}}}
+    if download:
+        doc["download"] = download
+    dumper.src_dump = FakeSrcDump(doc)
+    dumper.src_doc = dumper.src_dump.find_one({"_id": "ark"})
+    return dumper
+
+
+def run_dump(dumper, **kwargs):
+    return asyncio.run(dumper.dump(job_manager=SimpleNamespace(), **kwargs))
+
+
+def test_a_source_is_downloading_while_its_crawl_runs(build, tmp_path):
+    during = []
+
+    def crawl(directory):
+        during.append(dumper.src_dump.doc)
+        write_output(directory, RELEASE_2)
+
+    dumper = make_known_source(build, tmp_path, FAILED, crawl)
+    create_todump_list(dumper)
+    download = during[0]["download"]
+    assert download["status"] == "downloading"
+    assert not {"err", "tb", "time"} & set(download)  # the page would show the error of the last dump
+    assert download["started_at"] > FAILED["started_at"]
+    kept = ("last_success", "release", "data_folder")
+    assert {key: download[key] for key in kept} == {key: FAILED[key] for key in kept}
+    assert during[0]["upload"] == {"jobs": {"ark": {"status": "success"}}}
+
+
+def test_the_last_success_survives_a_dump_that_follows_it(build, tmp_path):
+    during = []
+    success = {"status": "success", "started_at": LAST_SUCCESS}
+    dumper = make_known_source(build, tmp_path, success, lambda d: during.append(dumper.src_dump.doc))
+    with pytest.raises(DumperException, match="does not exist"):
+        run_dump(dumper)
+    assert during[0]["download"]["last_success"] == LAST_SUCCESS
+    assert dumper.src_dump.doc["download"]["last_success"] == LAST_SUCCESS
+
+
+@pytest.mark.parametrize("download", [FAILED, None])
+def test_a_check_puts_the_last_status_back(build, tmp_path, download):
+    dumper = make_known_source(build, tmp_path, download, lambda d: write_output(d, RELEASE_2))
+    assert run_dump(dumper, check_only=True) == RELEASE_2
+    assert "downloading" in dumper.src_dump.statuses
+    assert dumper.src_dump.doc.get("download") == download
+
+
+def test_a_dump_that_finds_nothing_new_puts_the_last_status_back(build, tmp_path):
+    success = {"status": "success", "started_at": LAST_SUCCESS, "last_success": LAST_SUCCESS}
+    dumper = make_known_source(build, tmp_path, success, lambda d: write_output(d, RELEASE_1))
+    write_release(tmp_path / "dumped", RELEASE_1)
+    dumper.current_data_folder = str(tmp_path / "dumped")
+    assert run_dump(dumper) == "Nothing to dump"
+    assert "downloading" in dumper.src_dump.statuses
+    assert dumper.src_dump.doc["download"] == success
+
+
+def test_a_failed_crawl_registers_its_own_error(build, tmp_path):
+    dumper = make_known_source(build, tmp_path, FAILED, None)
+    with pytest.raises(DumperException, match="does not exist"):
+        run_dump(dumper)
+    download = dumper.src_dump.doc["download"]
+    assert download["status"] == "failed"
+    assert "does not exist" in download["err"]
+    assert download["last_success"] == LAST_SUCCESS
+
+
+def test_an_upload_made_during_the_crawl_is_not_overwritten(build, tmp_path):
+    """Before, the dump saved the source as it was when the crawl started, hours earlier."""
+
+    def crawl(directory):
+        dumper.src_dump.doc["upload"]["jobs"]["ark"] = {"status": "success", "count": 37}
+        write_output(directory, RELEASE_2)
+
+    dumper = make_known_source(build, tmp_path, FAILED, crawl)
+    create_todump_list(dumper)
+    dumper.register_status("success")
+    assert dumper.src_dump.doc["download"]["status"] == "success"
+    assert dumper.src_dump.doc["upload"]["jobs"]["ark"]["count"] == 37
+
+
+def test_the_status_is_saved_from_the_event_loop(build, tmp_path):
+    """Saving a source puts an event in an asyncio.Queue, which other threads must not touch."""
+    crawl_threads = []
+
+    def crawl(directory):
+        crawl_threads.append(threading.current_thread())
+        write_output(directory, RELEASE_2)
+
+    dumper = make_known_source(build, tmp_path, FAILED, crawl)
+    create_todump_list(dumper)
+    assert crawl_threads != [threading.current_thread()]
+    assert dumper.src_dump.threads == {threading.current_thread()}
+
+
+def test_a_cancelled_dump_leaves_its_source_canceled(build, tmp_path):
+    crawl = HeldCrawl()
+    dumper = make_known_source(build, tmp_path, FAILED, crawl)
+
+    async def run():
+        dump = asyncio.create_task(dumper.create_todump_list())
+        try:
+            assert await asyncio.to_thread(crawl.started.wait, 10)
+            await cancel(dump)
+        finally:
+            crawl.release()
+
+    asyncio.run(run())
+    assert dumper.src_dump.statuses == ["downloading", "canceled"]
+    assert "err" not in dumper.src_dump.doc["download"]
+
+
+def test_a_second_dump_does_not_change_the_status_of_the_first_one(build, tmp_path):
+    crawl = HeldCrawl()
+    first = make_known_source(build, tmp_path, FAILED, crawl)
+    second = make_crawl_dumper(build, tmp_path)
+    second.src_dump = first.src_dump
+
+    async def run():
+        dump = asyncio.create_task(first.create_todump_list())
+        try:
+            assert await asyncio.to_thread(crawl.started.wait, 10)
+            await second.create_todump_list()
+            assert first.src_dump.statuses == ["downloading"]
+        finally:
+            crawl.release()
+        await dump
+
+    asyncio.run(run())
 
 
 def write_data_only(directory):
