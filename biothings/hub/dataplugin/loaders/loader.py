@@ -16,7 +16,12 @@ import jsonschema
 import yaml
 
 from biothings import config as btconfig
-from biothings.hub.dataload.dumper import DockerContainerDumper, LastModifiedFTPDumper, LastModifiedHTTPDumper
+from biothings.hub.dataload.dumper import (
+    DockerContainerDumper,
+    KubernetesJobDumper,
+    LastModifiedFTPDumper,
+    LastModifiedHTTPDumper,
+)
 from biothings.hub.dataplugin.loaders.schema import load_manifest_schema
 from biothings.hub.dataplugin.loaders.schema.exceptions import determine_validation_error_category
 from biothings.hub.dataplugin.templates import generate_assisted_dumper_class, generate_assisted_uploader_class
@@ -92,6 +97,7 @@ class ManifestBasedPluginLoader(BasePluginLoader):
         "https": LastModifiedHTTPDumper,
         "ftp": LastModifiedFTPDumper,
         "docker": DockerContainerDumper,
+        "k8s": KubernetesJobDumper,
     }
 
     def _dict_for_base(self, data_url):
@@ -119,6 +125,9 @@ class ManifestBasedPluginLoader(BasePluginLoader):
     def _dict_for_docker(self, data_url):
         d = self._dict_for_base(data_url)
         return d
+
+    def _dict_for_k8s(self, data_url):
+        return self._dict_for_base(data_url)
 
     def can_load_plugin(self) -> bool:
         plugin = self.get_plugin_obj()

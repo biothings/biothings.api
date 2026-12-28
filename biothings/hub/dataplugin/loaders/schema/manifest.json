@@ -112,7 +112,7 @@
                             }
                         }
                     ],
-                    "description": "Data source url(s). Supported protocols are: [http, https, ftp, docker]. Only one protocol supported per dataplugin (for example: cannot mix http with ftp)",
+                    "description": "Data source url(s). Supported protocols are: [http, https, ftp, docker, k8s]. Only one protocol supported per dataplugin (for example: cannot mix http with ftp)",
                     "examples": [
                         [
                             "https://s3.pgkb.org/data/annotations.zip",
