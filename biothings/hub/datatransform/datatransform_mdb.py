@@ -35,6 +35,11 @@ class MongoDBEdge(DataTransformEdge):
                        The path with the lowest weight is preferred.
                        The default weight is 1.
         :type weight: int
+        :param check_index: Check that the lookup field is indexed. A missing index is logged
+                            as a warning here, and is an error once the edge is used: edges are
+                            usually created while the hub starts, which must not fail (the hub is
+                            needed to upload the collection again).
+        :type check_index: bool
         """
 
         super(MongoDBEdge, self).__init__(label)
@@ -44,21 +49,13 @@ class MongoDBEdge(DataTransformEdge):
         self.lookup = lookup
         self.field = field
         self.weight = weight
+        self.check_index = check_index
         if check_index:
             if self.collection_name in self.collection.database.collection_names():
-                avail_idxs = {}
-                for idx in self.collection.list_indexes():
-                    keys = idx["key"]
-                    # this could be a composite index, multiple keys being part of the index
-                    # we'll consider them as individually accessible, but I'm not sure how
-                    # MongoDB deals with that => TODO check
-                    for k in keys:
-                        avail_idxs[k] = True
-                if self.lookup not in avail_idxs:
-                    raise ValueError(
-                        "Field '%s' isn't indexed, this would " % self.lookup
-                        + "result in very long datatransform process"
-                    )
+                try:
+                    self.validate_index()
+                except ValueError as e:
+                    self.logger.warning("%s. Lookups will fail until it's indexed", e)
             else:
                 self.logger.warning("Collection '%s' doesn't exist, can't check indices" % self.collection_name)
 
@@ -86,6 +83,23 @@ class MongoDBEdge(DataTransformEdge):
         self._state["collection"] = mongo.get_src_db()[self.collection_name]
         self.logger.info("Registering collection:  {}".format(self.collection_name))
 
+    def validate_index(self):
+        """
+        Raise a ValueError if the lookup field isn't indexed. There's nothing to check when
+        the collection doesn't exist (no index at all, not even on _id).
+        """
+        avail_idxs = set()
+        for idx in self.collection.list_indexes():
+            # this could be a composite index, multiple keys being part of the index
+            # we'll consider them as individually accessible, but I'm not sure how
+            # MongoDB deals with that => TODO check
+            avail_idxs.update(idx["key"])
+        if avail_idxs and self.lookup not in avail_idxs:
+            raise ValueError(
+                "Field '%s' isn't indexed in collection '%s', this would " % (self.lookup, self.collection_name)
+                + "result in very long datatransform process"
+            )
+
     def edge_lookup(self, keylookup_obj, id_strct, debug=False):
         """
         Follow an edge given a key.
@@ -108,6 +122,9 @@ class MongoDBEdge(DataTransformEdge):
 
         id_lst = id_strct.id_lst
         if id_lst:
+            if self.check_index:
+                self.validate_index()
+                self.check_index = False  # once is enough
             find_lst = self.collection_find(id_lst, self.lookup, self.field)
 
             for doc in find_lst:
