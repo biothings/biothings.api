@@ -375,22 +375,49 @@ class JobManager:
         """
         return self.stop(recycling=True)
 
-    async def recycle_idle_workers(self):
+    def _check_idle_workers(self):
         """
-        Replace the worker processes, unless one of them is busy, to release the
-        memory they still hold. Python doesn't always return it to the system when
-        a job is done, especially free-threaded builds.
-        Return True if the workers were replaced.
+        Replace the worker processes if none is busy and one of them holds more than
+        HUB_MAX_IDLE_WORKER_MEM. Python doesn't always return memory to the system
+        when a job is done, especially free-threaded builds.
         """
-        if not self.auto_recycle_setting:
-            # disabled, or workers are threads: replacing those doesn't reliably release memory
-            return False
+        limit = getattr(config, "HUB_MAX_IDLE_WORKER_MEM", None)
+        # auto_recycle_setting is off when workers are threads: replacing those doesn't reliably release memory
+        if not limit or not self.auto_recycle_setting or self._pending_jobs_count():
+            return
+        for pid in list(getattr(self.process_queue, "_processes", None) or []):
+            try:
+                proc = psutil.Process(pid)
+                if proc.memory_info().rss <= limit:
+                    continue
+                # leave out what the worker shares with the hub: every new worker has it too.
+                # This is slower to read, so only do it for workers that look large
+                mem = proc.memory_full_info().uss
+            except psutil.Error:
+                continue
+            if mem > limit:
+                logger.info("Idle worker process %s still holds %s", pid, sizeof_fmt(mem))
+                self._recycling = self.loop.create_task(self._recycle_idle_workers())
+                return
+
+    async def _recycle_idle_workers(self, timeout=60):
         # hold back new jobs until the new queue is ready
         async with self.ok_to_run:
             if self._pending_jobs_count():
-                return False
-            await self.recycle_process_queue()
-        return True
+                return
+            logger.info("Replacing idle worker processes")
+            # same as shutdown(wait=True), without blocking the hub or needing a free thread.
+            # Workers forked before the old queue has ended can be stuck forever
+            ending = getattr(self.process_queue, "_executor_manager_thread", None)
+            self.process_queue.shutdown(wait=False)
+            give_up = time.time() + timeout
+            while ending and ending.is_alive():
+                if time.time() > give_up:
+                    logger.warning("Old worker processes still not stopped after %s seconds, going on", timeout)
+                    break
+                await asyncio.sleep(0.05)
+            self.process_queue = self._get_process_executor()
+            self._pchildren = None  # the cached worker processes are gone
 
     async def check_constraints(self, pinfo=None):
         mem_req = pinfo and pinfo.get("__reqs__", {}).get("mem") or 0
@@ -544,6 +571,7 @@ class JobManager:
         # JobManager state changes on its event-loop thread while it is alive.
         try:
             self.loop.call_soon_threadsafe(self._cleanup_process_job, job_id)
+            self.loop.call_soon_threadsafe(self._check_idle_workers)
         except RuntimeError:
             # The loop can already be closed during application shutdown.
             self._cleanup_process_job(job_id)

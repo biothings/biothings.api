@@ -408,6 +408,11 @@ SYNC_BATCH_SIZE = 10000
 # specified
 HUB_MAX_MEM_USAGE = None
 
+# Replace the worker processes when none is busy and one of them still holds more
+# than this, in bytes, not counting the memory it shares with the hub.
+# None never replaces them.
+HUB_MAX_IDLE_WORKER_MEM = 1024**3
+
 # Max number of *processes* hub can access to run jobs
 HUB_MAX_WORKERS = int(os.cpu_count() / 4)
 # Max number of *processes* used when syncing data

@@ -229,16 +229,18 @@ class TestJobManager:
             shutdown(manager)
 
     @pytest.mark.asyncio
-    async def test_recycle_idle_workers_waits_for_idle(self, monkeypatch):
+    async def test_replace_idle_workers_holding_memory(self, monkeypatch):
         monkeypatch.setattr(manager_module.config, "HUB_FREE_THREADED_WORKERS", False, raising=False)
+        monkeypatch.setattr(manager_module.config, "HUB_MAX_IDLE_WORKER_MEM", 2**40, raising=False)
         manager = make_manager(num_workers=1)
         try:
-            old_pid = await (await manager.defer_to_process(PINFO, os.getpid))
-            busy = await manager.defer_to_process(PINFO, time.sleep, 0.5)
-            assert await manager.recycle_idle_workers() is False
-            await busy
-            assert await manager.recycle_idle_workers() is True
-            assert await (await manager.defer_to_process(PINFO, os.getpid)) != old_pid
+            pid = await (await manager.defer_to_process(PINFO, os.getpid))
+            assert await (await manager.defer_to_process(PINFO, os.getpid)) == pid
+            # now any worker is over the limit, but must be kept while a job is waiting
+            monkeypatch.setattr(manager_module.config, "HUB_MAX_IDLE_WORKER_MEM", 1)
+            await manager.defer_to_process(PINFO, time.sleep, 0.5)
+            assert await (await manager.defer_to_process(PINFO, os.getpid)) == pid
+            assert await (await manager.defer_to_process(PINFO, os.getpid)) != pid
         finally:
             shutdown(manager)
 
