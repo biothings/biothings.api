@@ -7,6 +7,7 @@ release notes...) and without secrets (see biothings.utils.redact)
 import asyncio
 
 from biothings import config
+from biothings.hub.databuild.record_loss import format_loss
 from biothings.utils.hub_db import get_src_build, get_src_build_config, get_src_dump
 from biothings.utils.redact import redact_secrets
 
@@ -53,6 +54,9 @@ def build_summary(name):
     if not doc:
         raise ValueError("No build named '%s' (see lsmerge)" % name)
     meta = doc.get("_meta") or {}
+    record_loss = doc.get("record_loss")
+    if record_loss:
+        record_loss["sources"] = {source: format_loss(counts) for source, counts in record_loss["sources"].items()}
     summary = compact(
         name=doc["_id"],
         build_config=(doc.get("build_config") or {}).get("_id"),
@@ -62,6 +66,7 @@ def build_summary(name):
         version=meta.get("build_version"),
         documents=(meta.get("stats") or {}).get("total", doc.get("count")),
         sources={source: info.get("version") for source, info in records(meta.get("src")).items()},
+        record_loss=record_loss,  # to review before releasing the build
         steps=[
             compact(
                 step=job.get("step"),

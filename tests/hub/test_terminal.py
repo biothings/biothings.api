@@ -15,15 +15,20 @@ from types import SimpleNamespace
 from unittest import mock
 from unittest.mock import MagicMock
 
+import mongomock
 import pytest
 import tornado.testing
 import tornado.web
 from terminal_fakes import FakeShell, make_terminal
 
-from biothings.hub import HubServer, overview
+from biothings.hub import HubServer, overview, terminal as terminal_module
 from biothings.hub.api import EndpointDefinition, generate_api_routes
 from biothings.hub.api.handlers import auth
 from biothings.hub.api.handlers.terminal import TerminalCommandsHandler, TerminalRunHandler
+from biothings.hub.databuild.record_loss import record_loss_warning
+from biothings.hub.dataindex.indexer import IndexManager
+from biothings.hub.dataindex.snapshooter import SnapshotManager
+from biothings.hub.datarelease.publisher import ReleaseManager
 from biothings.hub.terminal import (
     BUILTIN_DETAILS,
     BUILTIN_HELP,
@@ -411,6 +416,108 @@ def test_console_displays_snapshot_alias_warning():
     outputs = terminal.console("restore_snapshot target snapshot_a --include-aliases")
     assert sum("Restoring snapshot aliases" in output for output in outputs) == 1
     assert outputs[-1] == "restored"
+
+
+LOST = {
+    "threshold": 0.1,
+    "compared_with": "disease_previous",
+    "sources": {"mondo": {"old": 26000, "new": 11000, "loss": 0.5769}},
+}
+
+
+@pytest.fixture
+def releases(monkeypatch):
+    """A terminal with the commands of a build's release, and builds: two of them lost documents"""
+    builds = mongomock.MongoClient()["hubdb"]["src_build"]
+    builds.insert_many(
+        [
+            {"_id": "disease_lost", "record_loss": LOST},
+            # its index and its snapshot aren't named after it
+            {
+                "_id": "disease_renamed",
+                "record_loss": LOST,
+                "index": {"disease_index": {}},
+                "snapshot": {"disease_snapshot": {}},
+            },
+            {"_id": "disease_fine", "record_loss": None},
+        ]
+    )
+    monkeypatch.setattr(terminal_module, "get_src_build", lambda: builds)
+    # they do nothing, but have the parameters of the hub's commands, which REVIEW names
+    methods = {
+        "index": IndexManager.index,
+        "snapshot": SnapshotManager.run_snapshot,
+        "publish": ReleaseManager.publish,
+        "publish_snapshot": ReleaseManager.publish_snapshot,
+        "publish_diff": ReleaseManager.publish_diff,
+    }
+    commands = {name: partial(mock.create_autospec(method), None) for name, method in methods.items()}
+    commands["follow_build"] = mock.create_autospec(overview.follow_build)
+    return make_terminal(**commands)[0]
+
+
+@pytest.mark.parametrize(
+    "line, build",
+    [
+        ("publish s3 disease_lost", "disease_lost"),
+        ("publish s3 disease_snapshot", "disease_renamed"),
+        ("publish_snapshot s3 disease_snapshot", "disease_renamed"),
+        ("publish_snapshot s3 any_snapshot --build-name disease_lost", "disease_lost"),
+        ("publish_diff s3 disease_lost --previous-build disease_fine", "disease_lost"),
+    ],
+)
+def test_publishing_a_build_which_lost_documents_must_be_confirmed(releases, line, build):
+    warning = record_loss_warning(build, LOST)
+    with pytest.raises(ConfirmationRequired) as error:
+        releases.run(line)
+    assert len(error.value.reasons) == 1 and error.value.reasons[0].endswith("): " + warning)
+    assert releases.run(line, confirmed=True)["warnings"] == [warning]  # still shown once confirmed
+
+
+@pytest.mark.parametrize(
+    "line",
+    [
+        "publish s3 disease_fine",
+        "publish s3 nope",  # no such build: the command tells
+        "publish_snapshot s3 disease_snapshot --build-name disease_fine",  # the build it's given comes first
+        "publish_diff s3 disease_fine --previous-build disease_lost",  # the previous build isn't the one released
+    ],
+)
+def test_publishing_other_builds_is_not_confirmed(releases, line):
+    assert "warnings" not in releases.run(line)
+
+
+@pytest.mark.parametrize(
+    "line, builds",
+    [
+        ("index local disease_lost", ["disease_lost"]),
+        ("snapshot s3 disease_index", ["disease_renamed"]),
+        # several indices, two of the same build
+        (
+            """snapshot s3 '["disease_fine", "disease_lost", "disease_index", "disease_renamed"]'""",
+            ["disease_lost", "disease_renamed"],
+        ),
+        ("follow_build disease_lost", ["disease_lost"]),
+    ],
+)
+def test_other_release_commands_show_what_a_build_lost(releases, line, builds):
+    assert releases.run(line)["warnings"] == ["\n".join(record_loss_warning(build, LOST) for build in builds)]
+
+
+def test_a_record_loss_does_not_replace_the_confirmation_of_a_command(releases):
+    def index(indexer_env, build_name):
+        pytest.fail("Not confirmed")
+
+    index.confirm = True  # eg. a hook command
+    releases.shell.commands["index"] = index
+    with pytest.raises(ConfirmationRequired, match="Record loss in build 'disease_lost'"):
+        releases.run("index local disease_lost")
+
+
+def test_release_commands_run_when_builds_cannot_be_read(releases, monkeypatch):
+    monkeypatch.setattr(terminal_module, "get_src_build", mock.Mock(side_effect=ConnectionError))
+    response = releases.run("publish s3 disease_lost")
+    assert response["failed"] is False and "warnings" not in response
 
 
 class Thing:

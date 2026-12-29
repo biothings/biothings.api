@@ -29,6 +29,7 @@ from biothings.hub.databuild.backend import (
 )
 from biothings.hub.databuild.buildconfig import AutoBuildConfig
 from biothings.hub.databuild.mapper import TransparentMapper
+from biothings.hub.databuild.record_loss import check_record_loss, record_loss_warning
 from biothings.hub.dataload.uploader import ResourceNotReady
 from biothings.hub.manager import BaseManager
 from biothings.utils import mongo
@@ -510,6 +511,16 @@ class DataBuilder:
             self.src_meta.setdefault(mainsrc, {}).setdefault("stats", {})
             self.src_meta[mainsrc]["stats"].update({src: count})
 
+    def check_record_loss(self, build_doc):
+        """What a build lost since the previous one (see record_loss.py). A build never fails because of it"""
+        try:
+            # with the sources merged before, when only some of them were merged this time
+            counts = dict(build_doc.get("merge_stats") or {}, **self.merge_stats)
+            return check_record_loss(self.source_backend.build, build_doc, counts)
+        except Exception as e:
+            self.logger.exception("Can't check record loss: %s", e)
+            return None
+
     def resolve_sources(self, sources: Union[str, List[str]]):
         """
         Source can be a string that may contain regex chars. It's usefull
@@ -617,6 +628,7 @@ class DataBuilder:
 
             async def do():
                 res = None
+                warning = None
                 if "merge" in steps or "post" in steps:
                     job = self.merge_sources(
                         source_names=sources, ids=ids, steps=steps, job_manager=job_manager, *args, **kwargs
@@ -651,15 +663,21 @@ class DataBuilder:
                         }
                         # custom
                         _meta.update(self.custom_metadata)
+                        record_loss = self.check_record_loss(build)
                         self.register_status(
                             "success",
                             build={
                                 "merge_stats": self.merge_stats,
                                 "mapping": self.mapping,
                                 "_meta": _meta,
+                                # (not merged with the one of a previous merge)
+                                "record_loss": record_loss and dict(record_loss, __REPLACE__=True),
                             },
                         )
                         self.logger.info("success %s", strargs, extra={"notify": True})
+                        warning = record_loss_warning(target_name, record_loss)
+                        if warning:
+                            self.logger.warning("%s", warning, extra={"notify": True})
                         # set next step
                         build_conf = AutoBuildConfig(build["build_config"])
                         if build_conf.should_diff_new_build():
@@ -671,6 +689,8 @@ class DataBuilder:
                         self.register_status("failed", job={"err": repr(e)})
                         self.logger.exception("failed %s: %s", strargs, e, extra={"notify": True})
                         raise
+                # what terminals show once the merge is done
+                return warning
 
             return job_manager.loop.create_task(do())
 

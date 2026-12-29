@@ -187,6 +187,31 @@ def test_diff_datasource_info(release_note_source):
     }
 
 
+@pytest.mark.ReleaseNoteSource
+def test_record_loss(release_note_source, tmp_path):
+    """A release note warns about what its new build lost (see biothings.hub.databuild.record_loss)"""
+    new_doc = release_note_source.new_src_build_reader.src_build_doc
+    assert "record_loss" not in release_note_source.to_dict()
+    assert "WARNING" not in ReleaseNoteTxt(release_note_source).save(tmp_path / "release_note.txt")
+
+    new_doc["record_loss"] = {
+        "threshold": 0.1,
+        "compared_with": "superhot_hg19_20210906_uthzjvjk",
+        "sources": {
+            "clinvar_hg19": {"old": 990233, "new": 1234, "loss": 0.9988},
+            "geno2mp": {"old": 37557266, "new": 30000000, "loss": 0.2012},
+        },
+    }
+    assert release_note_source.to_dict()["record_loss"] == new_doc["record_loss"]
+    assert (
+        "\n"
+        "WARNING: 2 sources lost 10% or more of their documents since build 'superhot_hg19_20210906_uthzjvjk':\n"
+        "- clinvar_hg19: 990,233 -> 1,234 (-99.9%)\n"
+        "- geno2mp: 37,557,266 -> 30,000,000 (-20.1%)\n"
+        "\n"
+    ) in ReleaseNoteTxt(release_note_source).save(tmp_path / "release_note.txt")
+
+
 @pytest.mark.ReleaseNoteTxt
 def test_format_number():
     assert ReleaseNoteTxt._format_number(0) == "0"

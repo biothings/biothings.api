@@ -149,6 +149,11 @@ AUTO_ARCHIVE_CONFIG = {
 }
 """
 
+# Once a build is merged, warn about the sources which lost at least this part of their documents since
+# the previous build (0.1 is 10%), so it's reviewed before it's released. None: no check. A build
+# configuration can have its own threshold ("record_loss_threshold")
+RECORD_LOSS_THRESHOLD = 0.1
+
 # Docker connection configuration
 # client_url should match the following formats:
 # ssh://ubuntu@remote_ip:port

@@ -7,6 +7,7 @@ from datetime import datetime
 
 from dateutil.parser import parse as dtparse
 
+from biothings.hub.databuild.record_loss import format_loss, summarize_record_loss
 from biothings.utils.dataload import update_dict_recur
 from biothings.utils.hub_db import get_source_fullname
 from biothings.utils.jsondiff import make as make_json_diff
@@ -71,6 +72,11 @@ class ReleaseNoteSrcBuildReader:
     def build_stats(self) -> dict:
         meta = self.src_build_doc.get("_meta", {})
         return meta.get("stats", {})
+
+    @property
+    def record_loss(self) -> dict:
+        """What the build lost since the build before it, if anything (see biothings.hub.databuild.record_loss)"""
+        return self.src_build_doc.get("record_loss")
 
     def _get_datasource_stats(self) -> dict:
         return self.src_build_doc.get("merge_stats", {})
@@ -322,6 +328,9 @@ class ReleaseNoteSource:
             "note": self.addon_note,
             "generated_on": str(datetime.now().astimezone()),
         }
+        # (since the build before the new one, which the old one doesn't have to be)
+        if self.new_src_build_reader.record_loss:
+            result["record_loss"] = self.new_src_build_reader.record_loss
         return result
 
 
@@ -453,6 +462,13 @@ class ReleaseNoteTxt(object):
         if self.changes["sources"]["deleted"]:
             txt += "Deleted datasource(s): %s\n" % ", ".join(sorted(list(self.changes["sources"]["deleted"])))
         if self.changes["sources"]:
+            txt += "\n"
+
+        record_loss = self.changes.get("record_loss")
+        if record_loss:
+            txt += "WARNING: %s:\n" % summarize_record_loss(record_loss)
+            for src, counts in record_loss["sources"].items():
+                txt += "- %s: %s\n" % (src, format_loss(counts))
             txt += "\n"
 
         table = prettytable.PrettyTable(["Updated stats.", "previous", "new"])
