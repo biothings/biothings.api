@@ -48,6 +48,7 @@ from pprint import pformat
 
 from biothings import config
 from biothings.hub.databuild.record_loss import release_warning
+from biothings.utils.dataload import alwayslist
 from biothings.utils.hub import (
     AlreadyRunningException,
     CommandError,
@@ -306,11 +307,7 @@ BUILTIN_HELP = {
 }
 
 # what the commands publishing a build do when it has a record loss (see REVIEW)
-REVIEWED_FIRST = (
-    " When the build lost an unusually large part of the documents of some sources since its previous build "
-    "(record loss, see build_summary), terminals show it and ask for a confirmation first: review the build, "
-    "then confirm (run --yes)."
-)
+REVIEWED_FIRST = " Asks for a confirmation when the build has a record loss (see build_summary): review it first."
 
 # More about the commands of a build's release, shown by "help <command>" before their docstring
 BUILTIN_DETAILS = {
@@ -340,12 +337,9 @@ BUILTIN_DETAILS = {
         "Merges the sources of a build configuration into a new build, in the target database, named "
         "<configuration>_<version>_<random>: its version is the date (YYYYMMDD) unless the configuration's "
         "build_version says otherwise. Its sources must have been uploaded successfully: merge <configuration> "
-        "--check tells which ones weren't, and why, without merging. Once merged, its sources are compared "
-        "with the previous build of the configuration: the ones which lost 10% or more of their documents "
-        "(RECORD_LOSS_THRESHOLD, or the configuration's record_loss_threshold) are returned as a warning, "
-        "stored in the build (record_loss, see build_summary) and written in its release note, to review "
-        "the build before releasing it: index, snapshot and follow_build show the warning again, and the "
-        "publish commands ask for a confirmation. If the configuration "
+        "--check tells which ones weren't, and why, without merging. Warns about the sources which lost 10% "
+        "or more of their documents since the previous build (RECORD_LOSS_THRESHOLD, or the configuration's "
+        "record_loss_threshold), to review the build before releasing it (see build_summary). If the configuration "
         "automates the next steps (autobuild, see build_config), they're queued once merged: diff and/or "
         "snapshot (pending, see build_summary). Otherwise: index it, then snapshot it, and/or diff it against "
         "a previous build."
@@ -436,10 +430,9 @@ CONFIRM = {
     "cancel": True,
 }
 
-# Commands of a build's release, with the parameters naming the build or one of its indices or snapshots
-# (the first one given): when the build lost an unusually large part of the documents of some of its
-# sources since its previous build (see biothings.hub.databuild.record_loss), terminals show that warning.
-# True: they also ask for a confirmation before running the command, the ones publishing the build.
+# Commands of a build's release, which show its record loss if it has one (see biothings.hub.databuild.record_loss):
+# the parameters naming the build, or one of its indices or snapshots (the first one given is used), and whether
+# to ask for a confirmation too (the commands publishing the build)
 REVIEW = {
     "index": (("build_name",), False),
     "snapshot": (("index",), False),
@@ -845,38 +838,10 @@ class HubTerminal:
 
     def confirmation_details(self, invocation):
         """Return whether confirmation is required and any warning to display for these arguments."""
-        required, warning = self.rule_details(invocation)
-        if warning is None:
-            review, warning = self.review_details(invocation)
-            required = required or review
-        return required, warning
-
-    def review_details(self, invocation):
-        """
-        For the commands of a build's release (see REVIEW): what to review before releasing the build they're
-        given, if anything, and whether the command must be confirmed because of it.
-        """
-        parameters, confirm = REVIEW.get(invocation.name) or ((), False)
-        signature = get_signature(invocation.command) if parameters else None
-        if signature is None:
-            return False, None
-        warnings = []
-        try:
-            arguments = signature.bind(*invocation.args, **invocation.kwargs).arguments
-            # the first one given, eg. publish_snapshot's build rather than its snapshot
-            given = next((arguments[name] for name in parameters if arguments.get(name) is not None), None)
-            # (eg. a list of indices to snapshot)
-            for name in given if isinstance(given, (list, tuple)) else [given]:
-                warning = release_warning(get_src_build(), name) if isinstance(name, str) else None
-                if warning and warning not in warnings:
-                    warnings.append(warning)
-        except Exception as e:  # it never prevents a command from running
-            logger.debug("Can't tell what to review before '%s': %s", invocation.display, e)
-        return (confirm, "\n".join(warnings)) if warnings else (False, None)
-
-    def rule_details(self, invocation):
-        """Confirmation and warning of a command according to its rule (see CONFIRM), for these arguments"""
         rule = self.confirmation(invocation.name, invocation.command)
+        warning = self.review_warning(invocation)
+        if warning:
+            return bool(rule) or REVIEW[invocation.name][1], warning
         if rule is None or rule is True:
             return bool(rule), None
         conditional = isinstance(rule, dict)
@@ -893,6 +858,21 @@ class HubTerminal:
             warning = rule["warning"] if arguments.arguments[rule["when"]] else None
             return bool(warning) and not arguments.arguments[rule["unless"]], warning
         return not arguments.arguments[rule], None
+
+    def review_warning(self, invocation):
+        """What to review before releasing the build given to a command (see REVIEW), None when there's nothing"""
+        if invocation.name not in REVIEW:
+            return None
+        parameters, _ = REVIEW[invocation.name]
+        try:
+            arguments = get_signature(invocation.command).bind(*invocation.args, **invocation.kwargs).arguments
+            given = next((arguments[name] for name in parameters if arguments.get(name)), None)
+            # snapshot accepts a list of indices, which can be of the same build
+            warnings = dict.fromkeys(release_warning(get_src_build(), name) for name in alwayslist(given))
+            return "\n".join(filter(None, warnings)) or None
+        except Exception as e:  # it never prevents a command from running
+            logger.warning("Can't tell what to review before '%s': %s", invocation.display, e)
+            return None
 
     def catalog(self):
         """Commands available from the terminal and hook files loaded, as consumed by terminal clients"""

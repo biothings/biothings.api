@@ -149,12 +149,9 @@ AUTO_ARCHIVE_CONFIG = {
 }
 """
 
-# Once a build is merged, its sources are compared with the previous build of the same build
-# configuration: the ones which lost at least this part of their documents (0.1 is 10%) are reported
-# in the build (BioThings Studio, build_summary), its release note and as a notification, so the
-# build can be reviewed before it's released: terminals show them with the commands of its release,
-# and ask for a confirmation before publishing it. A build configuration can have its own threshold
-# ("record_loss_threshold"). None: no check
+# Once a build is merged, warn about the sources which lost at least this part of their documents since
+# the previous build (0.1 is 10%), so it's reviewed before it's released. None: no check. A build
+# configuration can have its own threshold ("record_loss_threshold")
 RECORD_LOSS_THRESHOLD = 0.1
 
 # Docker connection configuration

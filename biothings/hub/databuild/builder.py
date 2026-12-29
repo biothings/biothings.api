@@ -512,21 +512,14 @@ class DataBuilder:
             self.src_meta[mainsrc]["stats"].update({src: count})
 
     def check_record_loss(self, build_doc):
-        """
-        Tell which sources lost an unusually large part of their documents since the previous build
-        (see biothings.hub.databuild.record_loss), None when that's not checked. It's stored in
-        the build document: a build never fails because of it.
-        """
+        """What a build lost since the previous one (see record_loss.py). A build never fails because of it"""
         try:
             # with the sources merged before, when only some of them were merged this time
             counts = dict(build_doc.get("merge_stats") or {}, **self.merge_stats)
-            record_loss = check_record_loss(self.source_backend.build, build_doc, counts)
+            return check_record_loss(self.source_backend.build, build_doc, counts)
         except Exception as e:
             self.logger.exception("Can't check record loss: %s", e)
             return None
-        if record_loss is not None:
-            record_loss["__REPLACE__"] = True  # not merged with the outcome of a previous merge
-        return record_loss
 
     def resolve_sources(self, sources: Union[str, List[str]]):
         """
@@ -677,7 +670,8 @@ class DataBuilder:
                                 "merge_stats": self.merge_stats,
                                 "mapping": self.mapping,
                                 "_meta": _meta,
-                                "record_loss": record_loss,
+                                # (not merged with the one of a previous merge)
+                                "record_loss": record_loss and dict(record_loss, __REPLACE__=True),
                             },
                         )
                         self.logger.info("success %s", strargs, extra={"notify": True})

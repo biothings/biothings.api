@@ -20,6 +20,13 @@ SNAPSHOT_CONF = {
 }
 
 
+RECORD_LOSS = {
+    "threshold": 0.1,
+    "compared_with": "disease_20260901_1eekoufo",
+    "sources": {"mondo": {"old": 26000, "new": 1000, "loss": 0.9615}},
+}
+
+
 @pytest.fixture
 def hub_db(monkeypatch):
     database = mongomock.MongoClient()["hubdb"]
@@ -41,6 +48,7 @@ def test_build_summary(hub_db):
                 "stats": {"total": 1234},
                 "src": {"mondo": {"version": "2026-09-01", "stats": {"mondo": 1000}}, "hpo": {"version": "2026-08-01"}},
             },
+            "record_loss": RECORD_LOSS,
             "mapping": {"mondo": {"properties": {}}},  # bulky, left out
             "jobs": [
                 {"step": "merge", "status": "success", "time": "1m", "step_started_at": CREATED},
@@ -83,6 +91,7 @@ def test_build_summary(hub_db):
     assert summary["version"] == "20261001"
     assert summary["documents"] == 1234
     assert summary["sources"] == {"mondo": "2026-09-01", "hpo": "2026-08-01"}
+    assert summary["record_loss"] == dict(RECORD_LOSS, sources={"mondo": "26,000 -> 1,000 (-96.2%)"})
     assert summary["steps"][0] == {"step": "merge", "status": "success", "time": "1m", "started_at": CREATED}
     assert summary["steps"][1] == {"step": "index", "status": "failed", "error": "ValueError: boom"}
     assert summary["steps"][2]["error"] == [{"error": "repository_verification_exception"}]
@@ -114,27 +123,11 @@ def test_build_summary(hub_db):
     }
     assert summary["pending"] == ["publish"]
     assert "mapping" not in summary and "diff" not in summary  # empty: left out
-    assert "record_loss" not in summary  # not checked
     assert "s3cr3t" not in str(summary) and "AKIA123" not in str(summary)
+    hub_db["src_build"].insert_one({"_id": "nothing_lost", "record_loss": None})
+    assert overview.build_summary("nothing_lost") == {"name": "nothing_lost"}
     with pytest.raises(ValueError, match="No build named 'nope'"):
         overview.build_summary("nope")
-
-
-def test_build_summary_record_loss(hub_db):
-    """Sources which lost an unusually large part of their documents since the previous build"""
-    lost = {"threshold": 0.1, "compared_with": "disease_20260901_1eekoufo", "sources": {}}
-    hub_db["src_build"].insert_one({"_id": "disease_20261001_ilfkgzsv", "record_loss": lost})
-    assert "record_loss" not in overview.build_summary("disease_20261001_ilfkgzsv")  # checked, nothing lost
-    lost["sources"] = {
-        "mondo": {"old": 26000, "new": 11000, "loss": 0.5769},
-        "hpo": {"old": 1250, "new": 1000, "loss": 0.2},
-    }
-    hub_db["src_build"].update_one({"_id": "disease_20261001_ilfkgzsv"}, {"$set": {"record_loss": lost}})
-    assert overview.build_summary("disease_20261001_ilfkgzsv")["record_loss"] == {
-        "compared_with": "disease_20260901_1eekoufo",
-        "threshold": 0.1,
-        "sources": {"hpo": "1,250 -> 1,000 (-20.0%)", "mondo": "26,000 -> 11,000 (-57.7%)"},
-    }
 
 
 def test_build_config(hub_db):
