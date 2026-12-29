@@ -229,7 +229,8 @@ class TestJobManager:
             shutdown(manager)
 
     @pytest.mark.asyncio
-    async def test_recycle_idle_workers_waits_for_idle(self):
+    async def test_recycle_idle_workers_waits_for_idle(self, monkeypatch):
+        monkeypatch.setattr(manager_module.config, "HUB_FREE_THREADED_WORKERS", False, raising=False)
         manager = make_manager(num_workers=1)
         try:
             old_pid = await (await manager.defer_to_process(PINFO, os.getpid))
