@@ -206,7 +206,6 @@ class JobManager:
         loop,
         process_queue=None,
         thread_queue=None,
-        max_memory_usage=None,
         num_workers=None,
         num_threads=None,
         auto_recycle=True,
@@ -243,16 +242,6 @@ class JobManager:
         if not os.path.exists(config.RUN_DIR):
             os.makedirs(config.RUN_DIR)
 
-        if max_memory_usage == "auto":
-            # try to find a nice limit...
-            limited = int(psutil.virtual_memory().available * 0.6)
-            logger.info("Auto-setting memory usage limit to %s", sizeof_fmt(limited))
-            max_memory_usage = limited
-        elif max_memory_usage:
-            logger.info("Setting memory usage to %s", sizeof_fmt(max_memory_usage))
-        else:
-            logger.info("No memory limit set")
-        self.max_memory_usage = max_memory_usage
         self.avail_memory = int(psutil.virtual_memory().available)
         self._phub = None
         # Process obj. for hub (process which JobManager is in)
@@ -261,8 +250,7 @@ class JobManager:
             # executor wouldn't reclaim any memory
             logger.info("Free-threaded workers: disabling process queue auto-recycling")
             auto_recycle = False
-        self.auto_recycle = auto_recycle  # active
-        self.auto_recycle_setting = auto_recycle  # keep setting if we need to restore it its orig value
+        self.auto_recycle = auto_recycle
         self.jobs = {}  # all active jobs (thread/process)
         # _process_job_ids is for storing Job IDs of calls deferred in process
         # executor, so that when Executor is recreated, staled Job IDs can
@@ -273,7 +261,7 @@ class JobManager:
         self._pchildren = []
         self.clean_staled()
 
-    def stop(self, force=False, recycling=False, wait=1):
+    def stop(self, force=False, wait=1):
         async def do():
             try:
                 # shutting down the process queue can take a while
@@ -292,15 +280,9 @@ class JobManager:
                 j = await self.defer_to_thread(pinfo, self.process_queue.shutdown)
                 # await on the future to be done
                 await j
-                if recycling:
-                    # now replace
-                    logger.info("Replacing process queue with new one")
-                    self.process_queue = self._get_process_executor()
-                    self._pchildren = None  # the cached worker processes are gone
-                else:
-                    self.process_queue = None
+                self.process_queue = None
             except Exception as e:
-                logger.error("Error while recycling the process queue: %s", e)
+                logger.error("Error while stopping the process queue: %s", e)
                 raise
 
         async def kill():
@@ -364,17 +346,6 @@ class JobManager:
                     # file after the snapshot was taken.
                     pass
 
-    def recycle_process_queue(self):
-        """
-        Replace current process queue with a new one. When processes
-        are used over and over again, memory tends to grow as python
-        interpreter keeps some data (...). Calling this method will
-        perform a clean shutdown on current queue, waiting for running
-        processes to terminate, then discard current queue and replace
-        it a new one.
-        """
-        return self.stop(recycling=True)
-
     def _check_idle_workers(self):
         """
         Replace the worker processes if none is busy and one of them holds more than
@@ -382,8 +353,8 @@ class JobManager:
         when a job is done, especially free-threaded builds.
         """
         limit = getattr(config, "HUB_MAX_IDLE_WORKER_MEM", None)
-        # auto_recycle_setting is off when workers are threads: replacing those doesn't reliably release memory
-        if not limit or not self.auto_recycle_setting or self._pending_jobs_count():
+        # auto_recycle is off when workers are threads: replacing those doesn't reliably release memory
+        if not limit or not self.auto_recycle or self._pending_jobs_count():
             return
         for pid in list(getattr(self.process_queue, "_processes", None) or []):
             try:
@@ -432,45 +403,11 @@ class JobManager:
                 pinfo.get("step"),
                 sizeof_fmt(mem_req),
             )
-        if self.max_memory_usage:
-            hub_mem = self.hub_memory
-            while hub_mem >= self.max_memory_usage:
-                if self.auto_recycle:
-                    pworkers = self.get_pid_files()
-                    tworkers = self.get_thread_files()
-                    if len(pworkers) == 0 and len(tworkers) == 0:
-                        logger.info("No worker running, recycling the process queue...")
-                        await self.recycle_process_queue()
-                        # still out of memory ?
-                        avail_mem = self.max_memory_usage - self.hub_memory
-                        if avail_mem <= 0:
-                            logger.error(
-                                "After recycling process queue, "
-                                "memory usage is still too high (needs at least %s more)"
-                                "now turn auto-recycling off to prevent infinite recycling...",
-                                sizeof_fmt(abs(avail_mem)),
-                            )
-                            self.auto_recycle = False
-                logger.info(
-                    "Hub is using too much memory to launch job {cat:%s,source:%s,step:%s}"
-                    " (%s used, more than max allowed %s), wait a little (job's already been postponed for %s)",
-                    pinfo.get("category"),
-                    pinfo.get("source"),
-                    pinfo.get("step"),
-                    sizeof_fmt(hub_mem),
-                    sizeof_fmt(self.max_memory_usage),
-                    timesofar(t0),
-                )
-                await asyncio.sleep(sleep_time)
-                waited = True
-                hub_mem = self.hub_memory
         if mem_req:
-            # max allowed mem is either the limit we gave and the os limit
-            max_mem = self.max_memory_usage and self.max_memory_usage or self.avail_memory
             # TODO: check projected memory (jobs with mem requirements currently running
             # as those jobs may not have reached their max mem usage yet)
             hub_mem = self.hub_memory
-            while mem_req >= (max_mem - hub_mem):
+            while mem_req >= (self.avail_memory - hub_mem):
                 logger.info(
                     "Job {cat:%s,source:%s,step:%s} needs %s to run, not enough to launch it "
                     "(hub consumes %s while max allowed is %s), wait a little  (job's already been postponed for %s)",
@@ -479,15 +416,12 @@ class JobManager:
                     pinfo.get("step"),
                     sizeof_fmt(mem_req),
                     sizeof_fmt(hub_mem),
-                    sizeof_fmt(max_mem),
+                    sizeof_fmt(self.avail_memory),
                     timesofar(t0),
                 )
                 await asyncio.sleep(sleep_time)
                 waited = True
-                # refresh limites and usage (manager can be modified from hub
-                # thus memory usage can be modified on-the-fly
                 hub_mem = self.hub_memory
-                max_mem = self.max_memory_usage and self.max_memory_usage or self.avail_memory
         worker_capacity = self.process_queue._max_workers
         pendings = self._pending_jobs_count() - worker_capacity
         while pendings >= config.MAX_QUEUED_JOBS:
@@ -533,11 +467,6 @@ class JobManager:
                 pinfo.get("step"),
                 timesofar(t0),
             )
-            # auto-recycle could have been temporarily disabled until more mem is assigned.
-            # if we've been able to run the job, it means we had enough mem so restore
-            # recycling setting (if auto_recycle was False, it's ignored
-            if self.auto_recycle_setting:
-                self.auto_recycle = self.auto_recycle_setting
 
     def _ensure_process_pool_alive(self):
         if not isinstance(self.process_queue, concurrent.futures.ProcessPoolExecutor):
@@ -957,7 +886,6 @@ class JobManager:
             },
             "memory": self.hub_memory,
             "available_system_memory": self.avail_memory,
-            "max_memory_usage": self.max_memory_usage,
             "hub_pid": self.hub_process.pid,
         }
 
@@ -1049,6 +977,5 @@ class JobManager:
             },
             "memory": summary["memory"],
             "available_system_memory": summary["available_system_memory"],
-            "max_memory_usage": summary["max_memory_usage"],
             "hub_pid": summary["hub_pid"],
         }

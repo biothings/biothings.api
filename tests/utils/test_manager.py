@@ -218,17 +218,6 @@ class TestJobManager:
             shutdown(manager)
 
     @pytest.mark.asyncio
-    async def test_stop_recycling_replaces_process_queue(self):
-        manager = make_manager()
-        try:
-            old_queue = manager.process_queue
-            await manager.stop(recycling=True)
-            assert manager.process_queue is not None
-            assert manager.process_queue is not old_queue
-        finally:
-            shutdown(manager)
-
-    @pytest.mark.asyncio
     async def test_replace_idle_workers_holding_memory(self, monkeypatch):
         monkeypatch.setattr(manager_module.config, "HUB_FREE_THREADED_WORKERS", False, raising=False)
         monkeypatch.setattr(manager_module.config, "HUB_MAX_IDLE_WORKER_MEM", 2**40, raising=False)
