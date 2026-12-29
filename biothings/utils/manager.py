@@ -296,6 +296,7 @@ class JobManager:
                     # now replace
                     logger.info("Replacing process queue with new one")
                     self.process_queue = self._get_process_executor()
+                    self._pchildren = None  # the cached worker processes are gone
                 else:
                     self.process_queue = None
             except Exception as e:
@@ -373,6 +374,23 @@ class JobManager:
         it a new one.
         """
         return self.stop(recycling=True)
+
+    async def recycle_idle_workers(self):
+        """
+        Replace the worker processes, unless one of them is busy, to release the
+        memory they still hold. Python doesn't always return it to the system when
+        a job is done, especially free-threaded builds.
+        Return True if the workers were replaced.
+        """
+        if not self.auto_recycle_setting:
+            # disabled, or workers are threads: replacing those doesn't reliably release memory
+            return False
+        # hold back new jobs until the new queue is ready
+        async with self.ok_to_run:
+            if self._pending_jobs_count():
+                return False
+            await self.recycle_process_queue()
+        return True
 
     async def check_constraints(self, pinfo=None):
         mem_req = pinfo and pinfo.get("__reqs__", {}).get("mem") or 0

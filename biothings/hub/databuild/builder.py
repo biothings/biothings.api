@@ -672,7 +672,17 @@ class DataBuilder:
                         self.logger.exception("failed %s: %s", strargs, e, extra={"notify": True})
                         raise
 
-            return job_manager.loop.create_task(do())
+            async def do_and_recycle():
+                try:
+                    return await do()
+                finally:
+                    # merging can leave workers holding many GBs of memory until the hub restarts
+                    try:
+                        await job_manager.recycle_idle_workers()
+                    except Exception as e:
+                        self.logger.warning("Couldn't recycle the workers after the build: %s", e)
+
+            return job_manager.loop.create_task(do_and_recycle())
 
         except (KeyboardInterrupt, Exception) as e:
             self.logger.exception(e)

@@ -3,6 +3,7 @@ import os
 import sys
 import sysconfig
 import threading
+import time
 from concurrent.futures import ProcessPoolExecutor, ThreadPoolExecutor
 
 import pytest
@@ -224,6 +225,19 @@ class TestJobManager:
             await manager.stop(recycling=True)
             assert manager.process_queue is not None
             assert manager.process_queue is not old_queue
+        finally:
+            shutdown(manager)
+
+    @pytest.mark.asyncio
+    async def test_recycle_idle_workers_waits_for_idle(self):
+        manager = make_manager(num_workers=1)
+        try:
+            old_pid = await (await manager.defer_to_process(PINFO, os.getpid))
+            busy = await manager.defer_to_process(PINFO, time.sleep, 0.5)
+            assert await manager.recycle_idle_workers() is False
+            await busy
+            assert await manager.recycle_idle_workers() is True
+            assert await (await manager.defer_to_process(PINFO, os.getpid)) != old_pid
         finally:
             shutdown(manager)
 
