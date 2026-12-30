@@ -11,7 +11,7 @@ requires:  # Optional. Listing all extra packages if need
 #  - pandas
 #  - numpy
 dumper:
-  data_url:  # Required. A string, or a list of strings, contains URLs. Currently supported protocols are: http, https, ftp, docker. http/https must not be mixed with ftp (only one protocol supported)
+  data_url:  # Required. A string, or a list of strings, contains URLs. Currently supported protocols are: http, https, ftp, docker, k8s. http/https must not be mixed with ftp (only one protocol supported)
 #    - https://s3.pgkb.org/data/annotations.zip
 #    - https://s3.pgkb.org/data/drugLabels.zip
 #    - https://s3.pgkb.org/data/occurrences.zip

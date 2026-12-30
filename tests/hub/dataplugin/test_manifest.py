@@ -9,6 +9,7 @@ import pathlib
 import jsonschema
 import pytest
 
+from biothings.hub.dataload.dumper import KubernetesJobDumper
 from biothings.hub.dataplugin.loaders.loader import ManifestBasedPluginLoader
 from biothings.hub.dataplugin.loaders.schema.exceptions import (
     ManifestTypeException,
@@ -109,3 +110,31 @@ def test_data_url_type_error_message(temporary_data_storage: pathlib.Path):
 
     assert "['dumper', 'data_url']" in validation_error.value.message
     assert "Expected type <string | array> | Discovered type <null>" in validation_error.value.message
+
+
+@pytest.mark.parametrize(
+    "data_url",
+    [
+        "k8s://in-cluster?namespace=hub&podtemplate=ark-crawler-template&path=/data/ark/data.ndjson",
+        'k8s://in-cluster?namespace=hub&image=crawlers&tag=ark&command=["python","run.py"]&path=/data/ark/data.ndjson',
+    ],
+)
+def test_k8s_data_url_gives_a_kubernetes_dumper(data_url: str, temporary_data_storage: pathlib.Path):
+    """
+    A k8s:// data_url passes the manifest validation and builds a KubernetesJobDumper with the url unchanged
+    """
+    manifest = {
+        "version": "1.0",
+        "dumper": {"data_url": data_url, "schedule": "0 16 * * 6"},
+        "uploader": {"parser": "parser:load_data", "on_duplicates": "error"},
+    }
+    manifest_loader = ManifestBasedPluginLoader(plugin_name="turbographicsfx")
+    manifest_loader.plugin_path_name = "turbographicsfx"
+
+    manifest_loader.validate_manifest(manifest)
+    dumper_class = manifest_loader.get_dumper_dynamic_class(temporary_data_storage, manifest["dumper"], metadata={})
+
+    assert issubclass(dumper_class, KubernetesJobDumper)
+    assert dumper_class.SRC_NAME == "turbographicsfx"
+    assert dumper_class.SRC_URLS == [data_url]
+    assert dumper_class.SCHEDULE == "0 16 * * 6"
