@@ -423,7 +423,15 @@ class Indexer:
                 if step.name == "index" and defer_index_registration:
                     step.state.succeed_without_registration()
                 else:
-                    step.state.succeed(x.data)
+                    # Always describe where the index is: "pre" doesn't when it reuses
+                    # an index, and doesn't run when only the later steps are repeated.
+                    step.state.succeed(
+                        {
+                            "host": self.es_client_args.get("hosts"),  # for frontend display
+                            "environment": self.env_name,  # used in snapshot module.
+                            **x.data,
+                        }
+                    )
 
         return x
 

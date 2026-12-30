@@ -262,3 +262,107 @@ def test_snapshot_lookup_cannot_find_index_until_post_succeeds(monkeypatch, data
 
     build_doc = snapshooter.SnapshotEnv._doc(snapshot_env, "test_index")
     assert build_doc["_id"] == "test_build"
+
+
+class FakeElasticsearch:
+    """The calls of the real pre_index, with the names of the existing indices."""
+
+    def __init__(self, names):
+        self.names = names
+        self.indices = self
+
+    async def exists(self, index):
+        return index in self.names
+
+    async def create(self, index, body):
+        self.names.add(index)
+
+    async def info(self):
+        return {"version": {"number": "8.0.0"}}
+
+    async def close(self):
+        pass
+
+
+@pytest.fixture
+def lifecycle(monkeypatch, dataindex_modules):
+    """Run the indexer with its real pre_index, failing at a given step, then look its index up like a snapshot."""
+    indexer_module, snapshooter = dataindex_modules
+    collection = FakeSrcBuildCollection([make_build_doc(), {**make_build_doc(), "_id": "cold", "target_name": "cold"}])
+    names = set()
+    monkeypatch.setattr(indexer_module, "AsyncElasticsearch", lambda **kwargs: FakeElasticsearch(names))
+    monkeypatch.setattr(indexer_module, "get_src_build", lambda: collection)
+    monkeypatch.setattr(snapshooter, "get_src_build", lambda: collection)
+
+    class RealPreIndexer(indexer_module.Indexer):
+        failing_step = None
+
+        async def do_index(self, *args, **kwargs):
+            if self.failing_step == "index":
+                raise RuntimeError("index failed")
+            return {"count": 2, "created_at": "index-step"}
+
+        async def post_index(self, *args, **kwargs):
+            if self.failing_step == "post":
+                raise RuntimeError("post failed")
+            return {}
+
+    class Lifecycle:
+        indexer_class = RealPreIndexer
+
+        def run(self, failing_step=None, **kwargs):
+            indexer = make_indexer(collection, RealPreIndexer)
+            indexer.failing_step = failing_step
+            if failing_step:
+                with pytest.raises(RuntimeError, match=f"{failing_step} failed"):
+                    asyncio.run(indexer.index(object(), **kwargs))
+            else:
+                asyncio.run(indexer.index(object(), **kwargs))
+
+        def registered(self):
+            return collection.find_one({"_id": "test_build"}).get("index", {}).get("test_index")
+
+        def snapshot_lookup(self):
+            snapshot_env = object.__new__(snapshooter.SnapshotEnv)
+            snapshot_env.idxenv = "local"
+            return snapshot_env._doc("test_index")["_id"]
+
+    return Lifecycle()
+
+
+def test_resume_after_index_failure_registers_environment(lifecycle):
+    lifecycle.run("index")
+    lifecycle.run("index", mode="resume")
+    assert lifecycle.registered() is None
+
+    lifecycle.run(mode="resume")
+
+    assert lifecycle.registered() == {
+        "host": "http://localhost:9200",
+        "environment": "local",
+        "count": 2,
+        "created_at": "index-step",
+    }
+    assert lifecycle.snapshot_lookup() == "test_build"
+
+
+def test_post_repeated_alone_registers_environment(lifecycle):
+    lifecycle.run("post")
+    assert lifecycle.registered() is None
+
+    lifecycle.run(steps=("post",))
+
+    assert lifecycle.snapshot_lookup() == "test_build"
+
+
+def test_cold_hot_index_registers_environment(dataindex_modules, lifecycle):
+    indexer_module, _ = dataindex_modules
+    collection = indexer_module.get_src_build()
+    env = {"name": "local", "args": {"hosts": "http://localhost:9200"}}
+    indexer = object.__new__(indexer_module.ColdHotIndexer)
+    indexer.cold = lifecycle.indexer_class(collection.find_one({"_id": "cold"}), env, "test_index")
+    indexer.hot = lifecycle.indexer_class(collection.find_one({"_id": "test_build"}), env, "test_index")
+
+    asyncio.run(indexer.index(object()))
+
+    assert lifecycle.snapshot_lookup() == "test_build"
