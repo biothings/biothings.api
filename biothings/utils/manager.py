@@ -831,7 +831,7 @@ class JobManager:
                         "step": worker["job"]["step"],
                         "id": worker["job"]["id"],
                     }
-            except psutil.NoSuchProcess as e:
+            except (psutil.NoSuchProcess, psutil.AccessDenied) as e:  # AccessDenied: it is exiting
                 print("child not found %s %s" % (child, e))
                 continue
 
