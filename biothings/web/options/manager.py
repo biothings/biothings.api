@@ -32,7 +32,7 @@ class OptionError(ValueError):
         self.info.update(kwargs)
 
     def simplify(self):
-        self.info = {k: v for k, v in self.info.items() if v}
+        self.info = {k: v for k, v in self.info.items() if v or v == 0}
 
     def __str__(self):
         return f"OptionError({pformat(self.info)})"
@@ -508,13 +508,13 @@ class Validator:
                 alias=self._defdict.get("alias"),
             )
 
-        if self.max:
+        if self.max is not None:
             if isinstance(obj, (list, tuple, set)):
                 self._check_list_max(obj)
             elif isinstance(obj, (int, float, complex)):
                 self._check_num_max(obj)
 
-        if self.min:
+        if self.min is not None:
             if isinstance(obj, (list, tuple, set)):
                 self._check_list_min(obj)
             elif isinstance(obj, (int, float, complex)):
