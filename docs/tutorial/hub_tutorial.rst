@@ -124,10 +124,7 @@ make sure everything is running fine.
    process_queue = concurrent.futures.ProcessPoolExecutor(max_workers=2)
    thread_queue = concurrent.futures.ThreadPoolExecutor()
    loop.set_default_executor(process_queue)
-   jmanager = JobManager(loop,
-                         process_queue, thread_queue,
-                         max_memory_usage=None,
-                         )
+   jmanager = JobManager(loop, process_queue, thread_queue)
 
 ``jmanager`` is our JobManager, it’s going to be used everywhere in the hub, each time a parallelized job is created.
 Species hub is a small one, there’s no need for many process workers, two should be fine.

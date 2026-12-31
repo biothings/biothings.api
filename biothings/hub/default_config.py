@@ -407,11 +407,10 @@ RELEASE_KEEP_N_RECENT_INDICES = 0
 SYNC_BATCH_SIZE = 10000
 
 # * 6. Job Manager *#
-# How much memory hub is allowed to use:
-# "auto" will let hub decides (will use 50%-60% of available RAM)
-# while None won't put any limits. Number of bytes can also be
-# specified
-HUB_MAX_MEM_USAGE = None
+# Replace the worker processes when none is busy and one of them still holds more
+# than this, in bytes, not counting the memory it shares with the hub.
+# None never replaces them.
+HUB_MAX_IDLE_WORKER_MEM = 1024**3
 
 # Max number of *processes* hub can access to run jobs
 HUB_MAX_WORKERS = int(os.cpu_count() / 4)

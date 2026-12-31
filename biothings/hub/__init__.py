@@ -599,10 +599,7 @@ class HubServer:
         loop = get_loop()
         from biothings.utils.manager import JobManager
 
-        args = self.mixargs(
-            "job",
-            {"num_workers": config.HUB_MAX_WORKERS, "max_memory_usage": config.HUB_MAX_MEM_USAGE},
-        )
+        args = self.mixargs("job", {"num_workers": config.HUB_MAX_WORKERS})
         job_manager = JobManager(loop, **args)
         self.managers["job_manager"] = job_manager
 

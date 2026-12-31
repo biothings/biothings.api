@@ -3,6 +3,7 @@ import os
 import sys
 import sysconfig
 import threading
+import time
 from concurrent.futures import ProcessPoolExecutor, ThreadPoolExecutor
 
 import pytest
@@ -217,13 +218,18 @@ class TestJobManager:
             shutdown(manager)
 
     @pytest.mark.asyncio
-    async def test_stop_recycling_replaces_process_queue(self):
-        manager = make_manager()
+    async def test_replace_idle_workers_holding_memory(self, monkeypatch):
+        monkeypatch.setattr(manager_module.config, "HUB_FREE_THREADED_WORKERS", False, raising=False)
+        monkeypatch.setattr(manager_module.config, "HUB_MAX_IDLE_WORKER_MEM", 2**40, raising=False)
+        manager = make_manager(num_workers=1)
         try:
-            old_queue = manager.process_queue
-            await manager.stop(recycling=True)
-            assert manager.process_queue is not None
-            assert manager.process_queue is not old_queue
+            pid = await (await manager.defer_to_process(PINFO, os.getpid))
+            assert await (await manager.defer_to_process(PINFO, os.getpid)) == pid
+            # now any worker is over the limit, but must be kept while a job is waiting
+            monkeypatch.setattr(manager_module.config, "HUB_MAX_IDLE_WORKER_MEM", 1)
+            await manager.defer_to_process(PINFO, time.sleep, 0.5)
+            assert await (await manager.defer_to_process(PINFO, os.getpid)) == pid
+            assert await (await manager.defer_to_process(PINFO, os.getpid)) != pid
         finally:
             shutdown(manager)
 

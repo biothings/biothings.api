@@ -410,7 +410,6 @@ async def do_index(plugin_name: Optional[str] = None, sub_source_name: Optional[
         loop=asyncio.get_running_loop(),
         process_queue=None,
         thread_queue=None,
-        max_memory_usage=None,
         num_workers=os.cpu_count(),
         num_threads=16,
         auto_recycle=True,
